@@ -47,14 +47,14 @@ afterEach(() => {
 describe("Hermes selected-session import", () => {
   it("searches real imported archives and externalized files only under the intended owner or named grant", async () => {
     const f = fixture();
-    f.db.exec("UPDATE messages SET content = 'alma canary' WHERE session_id = 'other'");
+    f.db.exec("UPDATE messages SET content = 'archive-b canary' WHERE session_id = 'other'");
     f.db.prepare("INSERT INTO messages(session_id,role,content,timestamp) VALUES ('selected','user',?,1002)")
-      .run("evafilecanary " + "x".repeat(HERMES_INLINE_BYTES + 1));
+      .run("archivefilecanary " + "x".repeat(HERMES_INLINE_BYTES + 1));
     f.db.close();
     const opts = { ...f.options, sessionKey: undefined, apply: true };
-    expect(await runSessionMigration({ ...opts, hermesArchiveAgent: "eva", sessionId: "eva-destination" }))
+    expect(await runSessionMigration({ ...opts, hermesArchiveAgent: "archive-a", sessionId: "archive-a-destination" }))
       .toMatchObject({ errorFiles: 0, importedMessages: 2 });
-    expect(await runSessionMigration({ ...opts, hermesSessionId: "other", hermesArchiveAgent: "alma", sessionId: "alma-destination" }))
+    expect(await runSessionMigration({ ...opts, hermesSessionId: "other", hermesArchiveAgent: "archive-b", sessionId: "archive-b-destination" }))
       .toMatchObject({ errorFiles: 0, importedMessages: 1 });
     const db = new DatabaseSync(f.dbPath);
     try {
@@ -65,29 +65,29 @@ describe("Hermes selected-session import", () => {
       const lcm = { timezone: "UTC", configView: { largeFilesDir }, getRetrieval: () => retrieval,
         getConversationStore: () => conversations } as LcmContextEngine;
       const deps = { config: resolveLcmConfig({}, { conversationScopePolicy: {
-        mode: "agent", archiveAccess: [{ readerAgentId: "k", archiveAgentId: "eva" }],
+        mode: "agent", archiveAccess: [{ readerAgentId: "reader", archiveAgentId: "archive-a" }],
       } }), isSubagentSessionKey: () => false, log: { warn: vi.fn() } } as unknown as LcmDependencies;
-      const native = await conversations.createConversation({ sessionId: "k-live", sessionKey: "agent:k:main" });
+      const native = await conversations.createConversation({ sessionId: "reader-live", sessionKey: "agent:reader:main" });
       await conversations.createMessage({ conversationId: native.conversationId, seq: 1, role: "user", content: "local canary", tokenCount: 2 });
       const search = (agent: string, params = {}) => createLcmGrepTool({ deps, lcm, sessionKey: `agent:${agent}:main` })
         .execute("search", { pattern: "canary", mode: "full_text", scope: "messages", allConversations: true, ...params });
-      const eva = query(f.dbPath, "SELECT conversation_id FROM conversations WHERE session_id='eva-destination'")[0]!.conversation_id;
-      const alma = query(f.dbPath, "SELECT conversation_id FROM conversations WHERE session_id='alma-destination'")[0]!.conversation_id;
-      expect((await search("k", { allConversations: false })).details).toMatchObject({ messages: [{ conversationId: native.conversationId }] });
-      expect((await search("k")).details).toMatchObject({ messages: [{ conversationId: native.conversationId }] });
-      expect((await search("eva")).details).toMatchObject({ messages: [{ conversationId: eva }] });
-      expect((await search("alma")).details).toMatchObject({ messages: [{ conversationId: alma }] });
-      expect((await search("k", { archiveAgentId: "eva" })).details).toMatchObject({ messages: [{ conversationId: eva }] });
-      for (const agent of ["alma", "aegis", "scout"]) {
-        expect((await search(agent, { archiveAgentId: "eva" })).details).toMatchObject({ error: expect.any(String) });
+      const firstArchive = query(f.dbPath, "SELECT conversation_id FROM conversations WHERE session_id='archive-a-destination'")[0]!.conversation_id;
+      const secondArchive = query(f.dbPath, "SELECT conversation_id FROM conversations WHERE session_id='archive-b-destination'")[0]!.conversation_id;
+      expect((await search("reader", { allConversations: false })).details).toMatchObject({ messages: [{ conversationId: native.conversationId }] });
+      expect((await search("reader")).details).toMatchObject({ messages: [{ conversationId: native.conversationId }] });
+      expect((await search("archive-a")).details).toMatchObject({ messages: [{ conversationId: firstArchive }] });
+      expect((await search("archive-b")).details).toMatchObject({ messages: [{ conversationId: secondArchive }] });
+      expect((await search("reader", { archiveAgentId: "archive-a" })).details).toMatchObject({ messages: [{ conversationId: firstArchive }] });
+      for (const agent of ["archive-b", "observer-a", "observer-b"]) {
+        expect((await search(agent, { archiveAgentId: "archive-a" })).details).toMatchObject({ error: expect.any(String) });
       }
       const fileId = String(query(f.dbPath, "SELECT file_id FROM large_files WHERE mime_type='text/plain'")[0]!.file_id);
       const described = (agent: string, params = {}) => createLcmDescribeTool({ deps, lcm, sessionKey: `agent:${agent}:main` })
         .execute("describe", { id: fileId, expandFile: true, expandFileMaxBytes: 128, allConversations: true, ...params });
-      expect((await described("k")).details).toMatchObject({ error: expect.stringContaining("Not found") });
-      expect((await described("alma")).details).toMatchObject({ error: expect.stringContaining("Not found") });
-      expect(JSON.stringify(await described("eva"))).toContain("evafilecanary");
-      expect(JSON.stringify(await described("k", { archiveAgentId: "eva" }))).toContain("evafilecanary");
+      expect((await described("reader")).details).toMatchObject({ error: expect.stringContaining("Not found") });
+      expect((await described("archive-b")).details).toMatchObject({ error: expect.stringContaining("Not found") });
+      expect(JSON.stringify(await described("archive-a"))).toContain("archivefilecanary");
+      expect(JSON.stringify(await described("reader", { archiveAgentId: "archive-a" }))).toContain("archivefilecanary");
     } finally { db.close(); }
   });
 
