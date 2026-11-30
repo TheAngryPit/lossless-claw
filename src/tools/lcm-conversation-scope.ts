@@ -108,7 +108,9 @@ export function parseIsoTimestampParam(
  */
 export async function resolveLcmConversationScope(input: ScopeInput): Promise<LcmConversationScope> {
   const policy = input.deps?.config?.conversationScopePolicy;
-  const archiveAgentId = input.params.archiveAgentId === "" ? undefined : input.params.archiveAgentId;
+  const rawArchive = input.params.archiveAgentId;
+  // Strict tool adapters may materialize an omitted optional argument.
+  const archiveAgentId = rawArchive == null || rawArchive === "" ? undefined : rawArchive;
   if (policy?.mode === "agent") return resolveAgentConversationScope(input, policy, archiveAgentId);
   if (archiveAgentId !== undefined) {
     return { allConversations: false, delegated: false, error: "Archive recall requires agent scope mode." };
@@ -202,7 +204,7 @@ async function resolveAgentConversationScope(
     // Archive grants cannot inherit the general child-session exception.
     conversationIds: ids,
     conversationId: scope.conversationId ?? (ids.length === 1 ? ids[0] : undefined),
-    archiveAgentId: inheritedArchive,
+    ...(inheritedArchive !== undefined ? { archiveAgentId: inheritedArchive } : {}),
   };
 }
 
