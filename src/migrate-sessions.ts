@@ -1,8 +1,10 @@
+import { createHash } from "node:crypto";
 import { constants, type Dirent } from "node:fs";
 import { access, mkdir, readdir, stat } from "node:fs/promises";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
+import { HERMES_ARCHIVE_CAUSE, isRecallAgentId, resolveSessionAgentId } from "./agent-identity.js";
 import { closeLcmConnection, createLcmDatabaseConnection } from "./db/connection.js";
 import { runLcmMigrations } from "./db/migration.js";
 import { buildMessageParts, filterPersistableMessages, toStoredMessage, type StoredMessage } from "./message-content.js";
@@ -11,9 +13,11 @@ import {
   extractOpenClawSenderMetadata,
   type OpenClawSenderMetadata,
 } from "./openclaw-sender-metadata.js";
-import { ConversationStore, type MessageRecord } from "./store/conversation-store.js";
+import { ConversationStore } from "./store/conversation-store.js";
 import { SummaryStore } from "./store/summary-store.js";
 import { withDatabaseTransaction } from "./transaction-mutex.js";
+import { iterateHermesMessages, readHermesTranscript, type HermesSourceMessage, type HermesTranscript } from "./hermes-transcript.js";
+import { addHermesProvenance, assertHermesSourceUnchanged, hermesStoredMessage, updateHermesReceipt, persistHermesArchives, validateHermesReplay } from "./hermes-import.js";
 import {
   hashCodexSource,
   hashCodexSourcePrefix,
@@ -30,7 +34,7 @@ import {
 } from "./transcript.js";
 
 export type MigrationFileStatus = "would-import" | "imported" | "up-to-date" | "skipped" | "error";
-export type SessionSourceFormat = "openclaw" | "codex";
+export type SessionSourceFormat = "openclaw" | "codex" | "hermes";
 
 export type MigrationFileResult = {
   file: string;
@@ -39,6 +43,8 @@ export type MigrationFileResult = {
   candidateMessages: number;
   importedMessages: number;
   skippedMessages: number;
+  externalizedValues?: number;
+  truncatedValues?: number;
   reason?: string;
   warnings: string[];
   error?: string;
@@ -46,10 +52,12 @@ export type MigrationFileResult = {
 
 export type SessionMigrationOptions = {
   sourceFormat?: SessionSourceFormat;
-  /** Required Codex destination binding. */
+  /** Required external-source destination ID. */
   sessionId?: string;
-  /** Required Codex destination binding. */
+  /** Explicit host session key, or omit in favor of a detached Hermes archive. */
   sessionKey?: string;
+  hermesSessionId?: string;
+  hermesArchiveAgent?: string;
   dbPath?: string;
   stateDir?: string;
   sessionDirs?: string[];
@@ -81,6 +89,8 @@ type PreparedSessionFile = {
   sessionKey?: string;
   sourceFormat: SessionSourceFormat;
   codex?: CodexTranscript;
+  hermes?: HermesTranscript;
+  detachedHermesArchive?: boolean;
   warnings: string[];
   stat: {
     size: number;
@@ -94,6 +104,7 @@ type ImportableMessage = {
   transcriptEntryId: string | null;
   openClawSenderMetadata: OpenClawSenderMetadata | null;
   codexSource?: CodexTranscriptMessage;
+  hermesSource?: HermesSourceMessage;
 };
 
 export function defaultStateDir(): string {
@@ -245,6 +256,24 @@ async function prepareSessionFile(
     };
   }
 
+  if (options.sourceFormat === "hermes") {
+    try {
+      const hermes = readHermesTranscript(file, options.hermesSessionId!.trim());
+      return {
+        file, sessionId: options.sessionId!.trim(), sessionKey: resolveHermesDestinationKey(options),
+        detachedHermesArchive: options.hermesArchiveAgent !== undefined,
+        sessionHeaderId: hermes.sessionId, sourceFormat: "hermes", hermes,
+        messages: [], stat: fileStat, warnings: hermes.warnings,
+      };
+    } catch (error) {
+      return {
+        file, status: "error", sessionId: options.sessionId!.trim(), candidateMessages: 0,
+        importedMessages: 0, skippedMessages: 0, reason: "invalid-hermes-source", warnings: [],
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+  }
+
   if (options.sourceFormat === "codex") {
     try {
       const codex = await readCodexTranscript(file);
@@ -341,6 +370,7 @@ function sqliteStringLiteral(value: string): string {
 }
 
 function toImportableMessages(prepared: PreparedSessionFile): ImportableMessage[] {
+  if (prepared.hermes) return []; // Hermes payloads are consumed one row at a time below.
   if (prepared.codex) {
     return prepared.codex.messages.map((codexSource) => {
       const stored = toStoredMessage(codexSource.message);
@@ -380,9 +410,10 @@ function buildDryRunResult(prepared: PreparedSessionFile | MigrationFileResult):
     file: prepared.file,
     status: "would-import",
     sessionId: prepared.sessionId,
-    candidateMessages: prepared.messages.length,
+    candidateMessages: (prepared.hermes?.messages.length ?? prepared.messages.length),
     importedMessages: 0,
     skippedMessages: 0,
+    ...(prepared.hermes ? { externalizedValues: prepared.hermes.externalizedValues, truncatedValues: prepared.hermes.truncatedValues } : {}),
     warnings: [...prepared.warnings],
   };
 }
@@ -391,6 +422,46 @@ class MigrationImportError extends Error {
   constructor(readonly reason: string, message: string) {
     super(message);
   }
+}
+
+const HERMES_ARCHIVE_SESSION_KIND = "hermes-archive";
+
+function resolveHermesDestinationKey(options: SessionMigrationOptions): string {
+  const owner = options.hermesArchiveAgent;
+  if (owner !== undefined) {
+    if (!isRecallAgentId(owner) || options.sessionKey !== undefined) {
+      throw new Error("--hermes-archive-agent requires a canonical agent ID and cannot be combined with --session-key.");
+    }
+    const binding = createHash("sha256").update(options.sessionId!.trim()).digest("hex");
+    return `agent:${owner}:${HERMES_ARCHIVE_SESSION_KIND}:${binding}`;
+  }
+  const key = options.sessionKey?.trim();
+  if (!key || !resolveSessionAgentId(key) || key.split(":")[2] === HERMES_ARCHIVE_SESSION_KIND) {
+    throw new Error("Hermes import requires an agent-owned --session-key (agent:<id>:...), or --hermes-archive-agent for a detached archive.");
+  }
+  return key;
+}
+
+async function getOrCreateHermesArchive(
+  db: DatabaseSync,
+  store: ConversationStore,
+  sessionId: string,
+  sessionKey: string,
+  title: string,
+) {
+  // The lookup includes inactive rows and rejects collisions by either binding.
+  // Do not repurpose native rows, even empty ones, or rebind another owner's archive.
+  const rows = db.prepare(
+    `SELECT conversation_id, session_id, session_key, active, archive_cause
+       FROM conversations WHERE session_id = ? OR session_key = ? LIMIT 2`,
+  ).all(sessionId, sessionKey);
+  if (rows.length === 0) return store.createConversation({ sessionId, sessionKey, title });
+  const row = rows[0]!;
+  if (rows.length !== 1 || row.session_id !== sessionId || row.session_key !== sessionKey ||
+      row.active !== 0 || row.archive_cause !== HERMES_ARCHIVE_CAUSE) {
+    throw new MigrationImportError("hermes-archive-binding-conflict", "Hermes archive destination conflicts with an existing session binding; choose a fresh destination ID.");
+  }
+  return (await store.getConversation(Number(row.conversation_id)))!;
 }
 
 type PersistedCodexSourceRow = {
@@ -646,13 +717,33 @@ async function importPreparedFile(
   conversationStore: ConversationStore,
   summaryStore: SummaryStore,
   prepared: PreparedSessionFile,
+  stateDir: string,
 ): Promise<MigrationFileResult> {
   const importable = toImportableMessages(prepared);
+  const candidateMessages = prepared.hermes?.messages.length ?? importable.length;
+  const hermesCounts = prepared.hermes ? { externalizedValues: prepared.hermes.externalizedValues, truncatedValues: prepared.hermes.truncatedValues } : {};
   const warnings: string[] = [...prepared.warnings];
   return withDatabaseTransaction(db, "BEGIN IMMEDIATE", async () => {
     let conversation;
     let existingCount: number;
-    if (prepared.codex) {
+    if (prepared.hermes) {
+      const sessionKey = prepared.sessionKey!;
+      const title = "Imported Hermes session " + prepared.hermes.sessionId;
+      if (prepared.detachedHermesArchive) {
+        conversation = await getOrCreateHermesArchive(db, conversationStore, prepared.sessionId, sessionKey, title);
+      } else {
+        const bySessionId = await conversationStore.getConversationForSession({ sessionId: prepared.sessionId });
+        const bySessionKey = await conversationStore.getConversationForSession({ sessionKey });
+        assertCodexDestinationBinding(bySessionId, bySessionKey, prepared.sessionId, sessionKey);
+        const archivedBinding = await conversationStore.getConversationBySessionId(prepared.sessionId);
+        if (archivedBinding?.sessionKey?.split(":")[2] === HERMES_ARCHIVE_SESSION_KIND) {
+          throw new MigrationImportError("hermes-archive-binding-conflict", "A detached Hermes archive already uses this destination ID.");
+        }
+        conversation = await conversationStore.getOrCreateConversation(prepared.sessionId, { title, sessionKey });
+      }
+      existingCount = await conversationStore.getMessageCount(conversation.conversationId);
+      assertHermesSourceUnchanged(prepared.file, prepared.hermes);
+    } else if (prepared.codex) {
       const sessionKey = prepared.sessionKey!;
       const bySessionId = await conversationStore.getConversationForSession({ sessionId: prepared.sessionId });
       const bySessionKey = await conversationStore.getConversationForSession({ sessionKey });
@@ -738,7 +829,7 @@ async function importPreparedFile(
         file: prepared.file,
         status: "skipped",
         sessionId: prepared.sessionId,
-        candidateMessages: importable.length,
+        candidateMessages,
         importedMessages: 0,
         skippedMessages: importable.length,
         reason: "existing-conversation-without-transcript-entry-ids",
@@ -761,7 +852,18 @@ async function importPreparedFile(
     const persistedCodexIds = prepared.codex
       ? readPersistedCodexSourceRows(db, conversation.conversationId, prepared.codex.threadId)
       : new Map<string, PersistedCodexSourceRow>();
+    const persistedHermesIds = prepared.hermes
+      ? validateHermesReplay(db, conversation.conversationId, existingCount, prepared.hermes)
+      : new Set<string>();
     for (const entry of importable) {
+      if (entry.hermesSource) {
+        if (persistedHermesIds.has(entry.hermesSource.id)) {
+          skippedMessages += 1;
+        } else {
+          toImport.push(entry);
+        }
+        continue;
+      }
       if (entry.codexSource) {
         if (persistedCodexIds.has(entry.codexSource.sourceId)) {
           skippedMessages += 1;
@@ -785,9 +887,16 @@ async function importPreparedFile(
       toImport.push(entry);
     }
 
-    const createdMessages: MessageRecord[] = [];
+    if (prepared.hermes) skippedMessages = persistedHermesIds.size;
+    const createdMessages: number[] = [];
     let nextSeq = (await conversationStore.getMaxSeq(conversation.conversationId)) + 1;
-    for (const entry of toImport) {
+    const hermesEntries = function* (source: HermesTranscript): Generator<ImportableMessage> {
+      for (const record of iterateHermesMessages(source, conversation.conversationId)) {
+        if (!persistedHermesIds.has(record.id)) yield { message: record.message, stored: hermesStoredMessage(record),
+          transcriptEntryId: null, openClawSenderMetadata: null, hermesSource: record };
+      }
+    };
+    for (const entry of prepared.hermes ? hermesEntries(prepared.hermes) : toImport) {
       const message = await conversationStore.createMessage({
         conversationId: conversation.conversationId,
         seq: nextSeq,
@@ -818,7 +927,9 @@ async function importPreparedFile(
       });
       await conversationStore.createMessageParts(
         message.messageId,
-        entry.codexSource
+        entry.hermesSource && prepared.hermes
+          ? addHermesProvenance(parts, entry.hermesSource, prepared.hermes, prepared.sessionId)
+          : entry.codexSource
           ? addCodexSourceProvenance(
               parts,
               entry.codexSource,
@@ -829,13 +940,22 @@ async function importPreparedFile(
             )
           : parts,
       );
-      createdMessages.push(message);
+      createdMessages.push(message.messageId);
     }
 
     await summaryStore.appendContextMessages(
       conversation.conversationId,
-      createdMessages.map((message) => message.messageId),
+      createdMessages,
     );
+    if (prepared.hermes) {
+      assertHermesSourceUnchanged(prepared.file, prepared.hermes);
+      await persistHermesArchives(db, summaryStore, conversation.conversationId, prepared.hermes, stateDir);
+      assertHermesSourceUnchanged(prepared.file, prepared.hermes);
+      updateHermesReceipt(db, conversation.conversationId, prepared.hermes);
+      if (prepared.detachedHermesArchive) {
+        await conversationStore.archiveConversation(conversation.conversationId, HERMES_ARCHIVE_CAUSE);
+      }
+    }
     if (prepared.codex) {
       const sourceCheck = await hashCodexSource(prepared.file);
       if (sourceCheck.hash !== prepared.codex.sourceHash) {
@@ -860,9 +980,10 @@ async function importPreparedFile(
         file: prepared.file,
         status: "up-to-date",
         sessionId: prepared.sessionId,
-        candidateMessages: importable.length,
+        candidateMessages,
         importedMessages: 0,
         skippedMessages,
+        ...hermesCounts,
         warnings,
       };
     }
@@ -871,9 +992,10 @@ async function importPreparedFile(
       file: prepared.file,
       status: "imported",
       sessionId: prepared.sessionId,
-      candidateMessages: importable.length,
+      candidateMessages,
       importedMessages: createdMessages.length,
       skippedMessages,
+      ...hermesCounts,
       warnings,
     };
   });
@@ -903,25 +1025,36 @@ function summarizeResult(params: {
 
 function validateSessionMigrationOptions(options: SessionMigrationOptions): SessionSourceFormat {
   const sourceFormat = options.sourceFormat ?? "openclaw";
-  if (sourceFormat !== "openclaw" && sourceFormat !== "codex") {
+  if (sourceFormat !== "openclaw" && sourceFormat !== "codex" && sourceFormat !== "hermes") {
     throw new Error(`Invalid source format: ${String(sourceFormat)}`);
+  }
+  if (sourceFormat !== "hermes" && options.hermesSessionId !== undefined) {
+    throw new Error("--hermes-session-id is only valid with --source-format hermes.");
+  }
+  if (sourceFormat !== "hermes" && options.hermesArchiveAgent !== undefined) {
+    throw new Error("--hermes-archive-agent is only valid with --source-format hermes.");
+  }
+  if (sourceFormat === "hermes" && !options.hermesSessionId?.trim()) {
+    throw new Error("Hermes import requires --hermes-session-id <source-session-id>.");
   }
   if (sourceFormat === "openclaw") {
     if (options.sessionId !== undefined || options.sessionKey !== undefined) {
-      throw new Error("--session-id and --session-key are only valid with --source-format codex.");
+      throw new Error("--session-id and --session-key are only valid with --source-format codex or hermes.");
     }
     return sourceFormat;
   }
   const sessionId = options.sessionId?.trim();
   const sessionKey = options.sessionKey?.trim();
-  if (!sessionId || !sessionKey) {
-    throw new Error("Codex import requires explicit --session-id and --session-key destination binding.");
+  const label = sourceFormat === "hermes" ? "Hermes" : "Codex";
+  if (!sessionId || (sourceFormat === "codex" && !sessionKey)) {
+    throw new Error(label + " import requires explicit --session-id and --session-key destination binding.");
   }
+  if (sourceFormat === "hermes") resolveHermesDestinationKey(options);
   if ((options.files?.length ?? 0) !== 1 || (options.sessionDirs?.length ?? 0) > 0) {
-    throw new Error("Codex import requires exactly one --file and does not accept --sessions-dir.");
+    throw new Error(label + " import requires exactly one --file and does not accept --sessions-dir.");
   }
   if (options.limit !== undefined || options.since !== undefined) {
-    throw new Error("Codex single-file import does not accept --limit or --since.");
+    throw new Error(label + " single-file import does not accept --limit or --since.");
   }
   return sourceFormat;
 }
@@ -934,6 +1067,14 @@ export async function runSessionMigration(
   const dbPath = normalizePathInput(options.dbPath ?? defaultDbPath(stateDir));
   const apply = options.apply === true;
   const files = await discoverSessionFiles({ ...options, sourceFormat, stateDir });
+  if (sourceFormat === "hermes") {
+    const sourceIdentity = await stat(files[0]).catch(() => null);
+    const destinationIdentity = await stat(dbPath).catch(() => null);
+    if (files[0] === dbPath || (sourceIdentity && destinationIdentity &&
+        sourceIdentity.dev === destinationIdentity.dev && sourceIdentity.ino === destinationIdentity.ino)) {
+      throw new Error("Hermes source and LCM destination must be different databases.");
+    }
+  }
   let prepared = await Promise.all(files.map((file) => prepareSessionFile(file, { ...options, sourceFormat })));
 
   if (!apply) {
@@ -947,6 +1088,19 @@ export async function runSessionMigration(
   }
 
   prepared = await Promise.all(prepared.map(async (file) => {
+    if (isPreparedSessionFile(file) && file.hermes) {
+      try {
+        assertHermesSourceUnchanged(file.file, file.hermes);
+        return file;
+      } catch (error) {
+        return {
+          file: file.file, status: "error" as const, sessionId: file.sessionId,
+          candidateMessages: (file.hermes?.messages.length ?? file.messages.length), importedMessages: 0, skippedMessages: 0,
+          reason: "hermes-source-changed-before-import", warnings: file.warnings,
+          error: error instanceof Error ? error.message : String(error),
+        };
+      }
+    }
     if (!isPreparedSessionFile(file) || !file.codex) {
       return file;
     }
@@ -959,7 +1113,7 @@ export async function runSessionMigration(
         file: file.file,
         status: "error" as const,
         sessionId: file.sessionId,
-        candidateMessages: file.messages.length,
+        candidateMessages: (file.hermes?.messages.length ?? file.messages.length),
         importedMessages: 0,
         skippedMessages: 0,
         reason: "codex-source-changed-before-import",
@@ -971,7 +1125,7 @@ export async function runSessionMigration(
         file: file.file,
         status: "error" as const,
         sessionId: file.sessionId,
-        candidateMessages: file.messages.length,
+        candidateMessages: (file.hermes?.messages.length ?? file.messages.length),
         importedMessages: 0,
         skippedMessages: 0,
         reason: "codex-source-unavailable-before-import",
@@ -981,7 +1135,7 @@ export async function runSessionMigration(
     }
   }));
 
-  if (sourceFormat === "codex" && !prepared.some(isPreparedSessionFile)) {
+  if (sourceFormat !== "openclaw" && !prepared.some(isPreparedSessionFile)) {
     return summarizeResult({
       apply,
       dbPath,
@@ -1004,14 +1158,14 @@ export async function runSessionMigration(
         continue;
       }
       try {
-        results.push(await importPreparedFile(db, conversationStore, summaryStore, file));
+        results.push(await importPreparedFile(db, conversationStore, summaryStore, file, stateDir));
       } catch (error) {
         const reason = error instanceof MigrationImportError ? error.reason : "import-failed";
         results.push({
           file: file.file,
           status: "error",
           sessionId: file.sessionId,
-          candidateMessages: file.messages.length,
+          candidateMessages: (file.hermes?.messages.length ?? file.messages.length),
           importedMessages: 0,
           skippedMessages: 0,
           reason,
