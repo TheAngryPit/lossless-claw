@@ -260,15 +260,19 @@
     },
     "conversationScopePolicy": {
       "label": "Conversation Scope Policy",
-      "help": "Optional principal confinement for recall tools in a shared database. Default unrestricted; operator-listed agents may retain global recall."
+      "help": "Optional per-principal or per-agent recall confinement in a shared database. Default unrestricted."
     },
     "conversationScopePolicy.mode": {
       "label": "Recall Scope Mode",
-      "help": "Principal restricts recall to the host session's agent and direct/group/channel identity. Unrestricted preserves existing behavior."
+      "help": "Principal confines recall to the host session principal; agent confines it to the host agent. Unrestricted preserves existing behavior."
     },
     "conversationScopePolicy.unrestrictedAgents": {
       "label": "Unrestricted Recall Agents",
       "help": "Exact agent IDs exempt from principal confinement. Does not widen delegated grants."
+    },
+    "conversationScopePolicy.archiveAccess": {
+      "label": "Named Hermes Archive Grants",
+      "help": "Agent mode only. Each directed readerAgentId/archiveAgentId pair allows explicitly selected imported Hermes archive recall, not live conversations."
     },
     "leafMinFanout": {
       "label": "Leaf Min Fanout",
@@ -646,13 +650,26 @@
         "properties": {
           "mode": {
             "type": "string",
-            "enum": ["unrestricted", "principal"],
+            "enum": ["unrestricted", "principal", "agent"],
             "default": "unrestricted"
           },
           "unrestrictedAgents": {
             "type": "array",
             "items": { "type": "string", "minLength": 1, "pattern": "^[^:]+$" },
             "default": []
+          },
+          "archiveAccess": {
+            "type": "array",
+            "default": [],
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["readerAgentId", "archiveAgentId"],
+              "properties": {
+                "readerAgentId": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$" },
+                "archiveAgentId": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$" }
+              }
+            }
           }
         }
       },

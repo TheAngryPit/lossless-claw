@@ -1,6 +1,7 @@
 import { homedir } from "os";
 import { join } from "path";
 import { MIN_FALLBACK_MAX_TOKENS } from "../summary-fallback.js";
+import { isRecallAgentId } from "../agent-identity.js";
 
 /**
  * Resolve the active OpenClaw state directory.
@@ -47,9 +48,11 @@ export type DynamicLeafChunkTokensConfig = {
 export type ProactiveThresholdCompactionMode = "deferred" | "inline";
 
 export type ConversationScopePolicy = {
-  mode: "unrestricted" | "principal";
+  mode: "unrestricted" | "principal" | "agent";
   /** Operator-controlled exceptions; never populated from tool arguments. */
   unrestrictedAgents: string[];
+  /** Directed grants to the named agent's imported Hermes archive only. */
+  archiveAccess?: { readerAgentId: string; archiveAgentId: string }[];
 };
 
 export type IndependentLogFileConfig = {
@@ -518,19 +521,35 @@ function parseEnvStrArray(value: string | undefined): string[] | undefined {
 function resolveConversationScopePolicy(value: unknown): ConversationScopePolicy {
   if (value === undefined) return { mode: "unrestricted", unrestrictedAgents: [] };
   const record = toRecord(value);
-  if (!record || (record.mode !== undefined && record.mode !== "unrestricted" && record.mode !== "principal")) {
-    throw new Error("conversationScopePolicy.mode must be unrestricted or principal");
+  if (!record || (record.mode !== undefined && record.mode !== "unrestricted" && record.mode !== "principal" && record.mode !== "agent")) {
+    throw new Error("conversationScopePolicy.mode must be unrestricted, principal or agent");
   }
-  if (Object.keys(record).some((key) => !["mode", "unrestrictedAgents"].includes(key))) {
+  if (Object.keys(record).some((key) => !["mode", "unrestrictedAgents", "archiveAccess"].includes(key))) {
     throw new Error("conversationScopePolicy contains an unknown option");
   }
   const agents = record.unrestrictedAgents ?? [];
   if (!Array.isArray(agents) || agents.some((agent) => typeof agent !== "string" || !agent.trim() || agent.includes(":"))) {
     throw new Error("conversationScopePolicy.unrestrictedAgents must contain non-empty agent IDs");
   }
+  const mode = record.mode ?? "unrestricted";
+  if (mode === "agent" && agents.length > 0) {
+    throw new Error("conversationScopePolicy.unrestrictedAgents cannot be used in agent mode");
+  }
+  const rawArchiveAccess = record.archiveAccess === undefined ? [] : record.archiveAccess;
+  if (!Array.isArray(rawArchiveAccess) || (mode !== "agent" && rawArchiveAccess.length > 0)) {
+    throw new Error("conversationScopePolicy.archiveAccess must be an array, and grants require agent mode");
+  }
+  const archiveAccess = rawArchiveAccess.map((grant: unknown) => {
+    const pair = toRecord(grant);
+    if (!pair || Object.keys(pair).length !== 2 || !isRecallAgentId(pair.readerAgentId) || !isRecallAgentId(pair.archiveAgentId)) {
+      throw new Error("conversationScopePolicy.archiveAccess requires exact readerAgentId and archiveAgentId pairs");
+    }
+    return { readerAgentId: pair.readerAgentId, archiveAgentId: pair.archiveAgentId };
+  });
   return {
-    mode: record.mode === "principal" ? "principal" : "unrestricted",
+    mode,
     unrestrictedAgents: [...new Set(agents.map((agent: string) => agent.trim()))],
+    ...(archiveAccess.length > 0 ? { archiveAccess } : {}),
   };
 }
 

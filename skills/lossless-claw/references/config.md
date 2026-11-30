@@ -53,8 +53,8 @@ policy is omitted from the system prompt.
 }
 ```
 
-- `mode`: `"unrestricted"` (default) or opt-in `"principal"`; no env override.
-- `unrestrictedAgents`: exact agent IDs exempt from top-level confinement (default `[]`).
+- `mode`: `"unrestricted"` (default), `"principal"` or `"agent"`; no env override.
+- `unrestrictedAgents`: exact agent IDs exempt from principal confinement (default `[]`). Agent mode rejects nonempty lists.
 - Principal mode confines all four recall tools, including direct summary/file IDs,
   to the host session's agent, channel, and DM/group/channel identity. A key shaped
   `agent:<agent>:<channel>:direct|group|channel:<id>` on `telegram`, `discord`, or
@@ -74,6 +74,19 @@ policy is omitted from the system prompt.
   DAG/message links. It does not defend against DB writers or corrupted cross-owner links.
 
 See [Principal-scoped recall](../../../docs/configuration.md#principal-scoped-recall).
+
+Agent mode confines all four recall tools to the host agent's stored ownership
+across channels and groups, including archived segments. By default recall still
+uses the current session family; `allConversations: true` searches the caller's
+conversations, never every agent's. Unknown owners and invalid host keys fail closed.
+
+`archiveAccess` defaults to `[]`. With `mode: "agent"`, a directed pair such as
+`{ "readerAgentId": "k", "archiveAgentId": "eva" }` lets K explicitly pass
+`archiveAgentId: "eva"` to grep, describe, or expand_query. That selects only
+inactive conversations marked as Hermes imports. It does not expose live or
+normally archived Eva sessions, and does not change K's ordinary recall scope.
+Delegated reads must still fit the original grant and agent policy. See
+[Agent-scoped recall](../../../docs/configuration.md#agent-scoped-recall-and-named-import-archives).
 
 ## High-impact settings
 

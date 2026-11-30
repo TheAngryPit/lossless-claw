@@ -10,6 +10,8 @@ export type ExpansionGrant = {
   grantId: string;
   /** Session ID that issued the grant */
   issuerSessionId: string;
+  /** Explicit archive selection inherited from an authorized recall query. */
+  archiveAgentId?: string;
   /** Conversation IDs the grantee is allowed to traverse */
   allowedConversationIds: number[];
   /** Specific summary IDs the grantee is allowed to expand (if empty, all within conversation are allowed) */
@@ -28,6 +30,7 @@ export type ExpansionGrant = {
 
 export type CreateGrantInput = {
   issuerSessionId: string;
+  archiveAgentId?: string;
   allowedConversationIds: number[];
   allowedSummaryIds?: string[];
   maxDepth?: number;
@@ -62,6 +65,7 @@ const EXPIRED_GRANT_RETENTION_MS = 60 * 60 * 1000;
 type GrantRow = {
   grant_id: string;
   issuer_session_id: string;
+  archive_agent_id: string | null;
   allowed_conversation_ids: string;
   allowed_summary_ids: string;
   max_depth: number;
@@ -84,6 +88,7 @@ export function ensureExpansionGrantTables(db: DatabaseSync): void {
     CREATE TABLE IF NOT EXISTS lcm_expansion_grants (
       grant_id TEXT PRIMARY KEY,
       issuer_session_id TEXT NOT NULL,
+      archive_agent_id TEXT,
       allowed_conversation_ids TEXT NOT NULL,
       allowed_summary_ids TEXT NOT NULL,
       max_depth INTEGER NOT NULL,
@@ -98,6 +103,9 @@ export function ensureExpansionGrantTables(db: DatabaseSync): void {
       grant_id TEXT NOT NULL
     );
   `);
+  if (!db.prepare("PRAGMA table_info(lcm_expansion_grants)").all().some((column) => column.name === "archive_agent_id")) {
+    db.exec("ALTER TABLE lcm_expansion_grants ADD COLUMN archive_agent_id TEXT");
+  }
 }
 
 // Rebuild the public grant shape from one stored row.
@@ -105,6 +113,7 @@ function toGrant(row: GrantRow): ExpansionGrant {
   return {
     grantId: row.grant_id,
     issuerSessionId: row.issuer_session_id,
+    ...(row.archive_agent_id == null ? {} : { archiveAgentId: row.archive_agent_id }),
     allowedConversationIds: JSON.parse(row.allowed_conversation_ids) as number[],
     allowedSummaryIds: JSON.parse(row.allowed_summary_ids) as string[],
     maxDepth: row.max_depth,
@@ -167,6 +176,7 @@ export class ExpansionAuthManager {
     const grant: ExpansionGrant = {
       grantId,
       issuerSessionId: input.issuerSessionId,
+      ...(input.archiveAgentId === undefined ? {} : { archiveAgentId: input.archiveAgentId }),
       allowedConversationIds: input.allowedConversationIds,
       allowedSummaryIds: input.allowedSummaryIds ?? [],
       maxDepth: input.maxDepth ?? DEFAULT_MAX_DEPTH,
@@ -181,13 +191,14 @@ export class ExpansionAuthManager {
       this.db
         .prepare(
         `INSERT INTO lcm_expansion_grants (
-           grant_id, issuer_session_id, allowed_conversation_ids, allowed_summary_ids,
+           grant_id, issuer_session_id, archive_agent_id, allowed_conversation_ids, allowed_summary_ids,
            max_depth, token_cap, consumed_tokens, expires_at_ms, revoked, created_at_ms
-         ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, 0, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?)`,
       )
       .run(
         grant.grantId,
         grant.issuerSessionId,
+        grant.archiveAgentId ?? null,
         JSON.stringify(grant.allowedConversationIds),
         JSON.stringify(grant.allowedSummaryIds),
         grant.maxDepth,
@@ -571,6 +582,7 @@ export async function createDelegatedExpansionGrant(
   const grant = await manager.transaction(async () => {
     const created = await manager.createGrant({
       issuerSessionId: input.issuerSessionId,
+      archiveAgentId: input.archiveAgentId,
       allowedConversationIds: input.allowedConversationIds,
       allowedSummaryIds: input.allowedSummaryIds,
       maxDepth: input.maxDepth,

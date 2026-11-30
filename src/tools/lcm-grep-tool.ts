@@ -3,7 +3,7 @@ import type { LcmContextEngine } from "../engine.js";
 import type { LcmDependencies } from "../types.js";
 import type { AnyAgentTool } from "./common.js";
 import { jsonResult } from "./common.js";
-import { parseIsoTimestampParam, resolveLcmConversationScope } from "./lcm-conversation-scope.js";
+import { lcmArchiveAgentIdParam, parseIsoTimestampParam, resolveLcmConversationScope } from "./lcm-conversation-scope.js";
 import { formatTimestamp } from "../compaction.js";
 import { DEFAULT_LARGE_FILE_SEARCH_MAX_BYTES } from "../store/summary-store.js";
 
@@ -60,6 +60,7 @@ const LcmGrepSchema = Type.Object({
         "Set true to explicitly search across all conversations. Ignored when conversationId is provided.",
     }),
   ),
+  archiveAgentId: lcmArchiveAgentIdParam,
   since: Type.Optional(
     Type.String({
       description: "Only return matches created at or after this ISO timestamp.",

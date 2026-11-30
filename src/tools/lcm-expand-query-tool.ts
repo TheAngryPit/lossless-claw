@@ -1,8 +1,9 @@
 import { Type } from "@sinclair/typebox";
+import { resolveSessionAgentId } from "../agent-identity.js";
 import type { LcmContextEngine } from "../engine.js";
 import type { LcmDependencies } from "../types.js";
 import { jsonResult, type AnyAgentTool } from "./common.js";
-import { resolveLcmConversationScope } from "./lcm-conversation-scope.js";
+import { lcmArchiveAgentIdParam, resolveLcmConversationScope } from "./lcm-conversation-scope.js";
 import {
   formatExpansionFailure,
   runDelegatedExpandQuery,
@@ -71,6 +72,7 @@ function createLcmExpandQuerySchema(dynamicToolTimeoutMs: number) {
           "Set true to explicitly allow cross-conversation lookup. Ignored when conversationId is provided.",
       }),
     ),
+    archiveAgentId: lcmArchiveAgentIdParam,
     maxTokens: Type.Optional(
       Type.Number({
         description: `Maximum answer tokens to target (default: ${DEFAULT_MAX_ANSWER_TOKENS}).`,
@@ -678,8 +680,9 @@ export function createLcmExpandQueryTool(input: {
         });
       }
 
+      const agentScoped = input.deps.config.conversationScopePolicy?.mode === "agent";
       const callerSessionKey =
-        (typeof input.requesterSessionKey === "string"
+        (agentScoped ? input.sessionKey : typeof input.requesterSessionKey === "string"
           ? input.requesterSessionKey
           : input.sessionId
         )?.trim() ?? "";
@@ -812,7 +815,7 @@ export function createLcmExpandQueryTool(input: {
           });
         }
 
-        const requesterAgentId = input.deps.normalizeAgentId(
+        const requesterAgentId = resolveSessionAgentId(agentScoped ? callerSessionKey : undefined) ?? input.deps.normalizeAgentId(
           input.deps.parseAgentSessionKey(callerSessionKey)?.agentId,
         );
         const childExpansionDepth = resolveNextExpansionDepth(callerSessionKey);
@@ -833,6 +836,7 @@ export function createLcmExpandQueryTool(input: {
             callerSessionKey,
             requesterAgentId,
             bucket,
+            archiveAgentId: conversationScope.archiveAgentId,
             query: query || undefined,
             prompt,
             maxTokens,
@@ -881,6 +885,7 @@ export function createLcmExpandQueryTool(input: {
               callerSessionKey,
               requesterAgentId,
               bucket,
+              archiveAgentId: conversationScope.archiveAgentId,
               query: query || undefined,
               prompt,
               maxTokens,

@@ -95,6 +95,41 @@ The policy trusts the host's session key and stored conversation ownership. It
 does not defend against database writers or repair corrupted cross-owner summary
 DAG/message links; normal per-conversation DAG integrity remains a prerequisite.
 
+## Agent-scoped recall and named import archives
+
+For agent ownership across channels, groups, and sessions, set:
+
+```json
+{
+  "conversationScopePolicy": {
+    "mode": "agent",
+    "archiveAccess": [{ "readerAgentId": "k", "archiveAgentId": "eva" }]
+  }
+}
+```
+
+- The host session key, not tool arguments or a runtime session ID, identifies
+  the caller. A conversation's stored `agent:<id>:...` key identifies its owner,
+  including archived segments. Missing or invalid keys are not inferred.
+- All four recall tools use the owner boundary. Without a selector, the default
+  is still the current session family. `allConversations: true` includes all of
+  the caller's owned conversations, not another agent's. Explicit conversation,
+  summary, or file IDs cannot override that boundary.
+- `unrestrictedAgents` exceptions are only for principal mode; agent mode
+  rejects a nonempty exemption list. `archiveAccess` is optional, directed, and
+  empty by default. It grants no access unless explicitly selected.
+- To select a named archive, pass `archiveAgentId: "eva"` to `lcm_grep`,
+  `lcm_describe`, or `lcm_expand_query`. Only inactive conversations marked as
+  deliberate Hermes archives are eligible, never Eva's live conversations or
+  ordinary archived sessions. A supplied `conversationId` narrows this set.
+  Archives without summaries can be searched as messages with `lcm_grep`.
+- A delegated child is limited to the intersection of its grant and agent
+  policy. A child of an authorized archive expansion inherits the selected
+  archive and cannot switch archives or widen the grant with tool arguments.
+
+This changes only in-process recall. The same host, storage, and DAG trust
+boundary as principal mode applies. No host API change or upgrade is required.
+
 ## Recall tool availability
 
 Lossless declares `lcm_grep`, `lcm_describe`, `lcm_expand`, and
@@ -210,7 +245,8 @@ host policy.
   "maxExpandTokens": 4000,
   "conversationScopePolicy": {
     "mode": "unrestricted",
-    "unrestrictedAgents": []
+    "unrestrictedAgents": [],
+    "archiveAccess": []
   },
   "largeFileThresholdTokens": 25000,
   "summaryProvider": "",
@@ -384,8 +420,9 @@ The Settings editor displays fixed defaults from the plugin manifest. Automatic 
 | `largeFileTokenThreshold` | `integer` | alias of `largeFileThresholdTokens` | `LCM_LARGE_FILE_TOKEN_THRESHOLD` | Legacy alias accepted by the runtime. Prefer `largeFileThresholdTokens` in new config. |
 | `maxAssemblyTokenBudget` | `integer` | unset | `LCM_MAX_ASSEMBLY_TOKEN_BUDGET` | Optional hard cap for assembly and threshold evaluation, useful with smaller-context models. |
 | `maxExpandTokens` | `integer` | `4000` | `LCM_MAX_EXPAND_TOKENS` | Default token cap for `lcm_expand_query` responses. |
-| `conversationScopePolicy.mode` | `"unrestricted" \| "principal"` | `"unrestricted"` | none | Opt-in owner confinement for the four recall tools. See [Principal-scoped recall](#principal-scoped-recall). |
-| `conversationScopePolicy.unrestrictedAgents` | `string[]` | `[]` | none | Exact operator-listed agent IDs that retain unrestricted top-level recall. Never widens a delegated grant. |
+| `conversationScopePolicy.mode` | `"unrestricted" \| "principal" \| "agent"` | `"unrestricted"` | none | Opt-in [principal](#principal-scoped-recall) or [agent](#agent-scoped-recall-and-named-import-archives) confinement for all four recall tools. |
+| `conversationScopePolicy.unrestrictedAgents` | `string[]` | `[]` | none | Principal-mode top-level exceptions. Agent mode rejects nonempty lists. Never widens a delegated grant. |
+| `conversationScopePolicy.archiveAccess` | `{ readerAgentId: string; archiveAgentId: string }[]` | `[]` | none | Agent-mode directed grants to explicitly selected, marked Hermes archives. Both IDs are exact canonical agent IDs. |
 
 Forked child sessions are also bounded by `bootstrapMaxTokens` during bootstrap
 import. This protects the LCM database from importing unbounded parent history,

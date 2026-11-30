@@ -7,7 +7,7 @@ import {
 import type { LcmDependencies } from "../types.js";
 import type { AnyAgentTool } from "./common.js";
 import { jsonResult } from "./common.js";
-import { getLcmConversationIds, resolveLcmConversationScope } from "./lcm-conversation-scope.js";
+import { getLcmConversationIds, lcmArchiveAgentIdParam, resolveLcmConversationScope } from "./lcm-conversation-scope.js";
 import { formatTimestamp } from "../compaction.js";
 import type { DescribeResult } from "../retrieval.js";
 import { extractLcmDescribeId } from "./lcm-describe-id.js";
@@ -42,6 +42,7 @@ const LcmDescribeSchema = Type.Object({
         "Set true to explicitly allow lookups across all conversations. Ignored when conversationId is provided.",
     }),
   ),
+  archiveAgentId: lcmArchiveAgentIdParam,
   tokenCap: Type.Optional(
     Type.Number({
       description: "Optional budget cap used for subtree manifest budget-fit annotations.",

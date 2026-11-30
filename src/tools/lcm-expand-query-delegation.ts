@@ -66,6 +66,7 @@ type RunDelegatedExpandQueryParams = {
   callerSessionKey: string;
   requesterAgentId: string;
   bucket: DelegatedConversationBucket;
+  archiveAgentId?: string;
   query?: string;
   prompt: string;
   maxTokens: number;
@@ -337,6 +338,7 @@ async function runDelegatedQueryAttempt(
       delegatedSessionKey: childSessionKey,
       issuerSessionId: params.callerSessionKey || "main",
       allowedConversationIds: [params.bucket.conversationId],
+      archiveAgentId: params.archiveAgentId,
       tokenCap: params.tokenCap,
       ttlMs: Math.max(
         1,

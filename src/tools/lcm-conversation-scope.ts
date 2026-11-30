@@ -1,3 +1,6 @@
+import { Type } from "@sinclair/typebox";
+import { isRecallAgentId, resolveSessionAgentId } from "../agent-identity.js";
+import type { ConversationScopePolicy } from "../db/config.js";
 import type { LcmContextEngine } from "../engine.js";
 import {
   getRuntimeExpansionAuthManager,
@@ -12,7 +15,20 @@ export type LcmConversationScope = {
   conversationIds?: number[];
   allConversations: boolean;
   delegated: boolean;
+  archiveAgentId?: string;
   error?: string;
+};
+
+export const lcmArchiveAgentIdParam = Type.Optional(Type.String({
+  description: "Select only the named agent's imported Hermes archive. Requires an operator grant in agent recall mode. Omit for normal recall.",
+}));
+
+type ScopeInput = {
+  lcm: LcmContextEngine;
+  params: Record<string, unknown>;
+  sessionId?: string;
+  sessionKey?: string;
+  deps?: Pick<LcmDependencies, "isSubagentSessionKey" | "log"> & Partial<Pick<LcmDependencies, "config">>;
 };
 
 type ConversationScopeStore = ReturnType<LcmContextEngine["getConversationStore"]> & {
@@ -90,18 +106,16 @@ export function parseIsoTimestampParam(
  * 2. allConversations=true (cross-conversation mode)
  * 3. Current session's LCM conversation
  */
-export async function resolveLcmConversationScope(input: {
-  lcm: LcmContextEngine;
-  params: Record<string, unknown>;
-  sessionId?: string;
-  sessionKey?: string;
-  deps?: Pick<LcmDependencies, "isSubagentSessionKey" | "log"> & Partial<Pick<LcmDependencies, "config">>;
-}): Promise<LcmConversationScope> {
-  const scope = await resolveBaseLcmConversationScope(input);
-  // A delegated child is bounded by the parent's grant, including its own exact
-  // active child conversation. An operator exception must never widen that grant.
-  if (scope.error || scope.delegated) return scope;
+export async function resolveLcmConversationScope(input: ScopeInput): Promise<LcmConversationScope> {
   const policy = input.deps?.config?.conversationScopePolicy;
+  const archiveAgentId = input.params.archiveAgentId === "" ? undefined : input.params.archiveAgentId;
+  if (policy?.mode === "agent") return resolveAgentConversationScope(input, policy, archiveAgentId);
+  if (archiveAgentId !== undefined) {
+    return { allConversations: false, delegated: false, error: "Archive recall requires agent scope mode." };
+  }
+  const scope = await resolveBaseLcmConversationScope(input);
+  // Preserve the original principal-policy delegation semantics.
+  if (scope.error || scope.delegated) return scope;
   if (!policy || policy.mode === "unrestricted") return scope;
   const sessionKey = input.sessionKey?.trim();
   const principal = resolveSessionPrincipal(sessionKey);
@@ -126,8 +140,80 @@ export async function resolveLcmConversationScope(input: {
   return scope;
 }
 
+async function resolveAgentConversationScope(
+  input: ScopeInput,
+  policy: ConversationScopePolicy,
+  requestedArchive: unknown,
+): Promise<LcmConversationScope> {
+  const sessionKey = input.sessionKey?.trim();
+  const caller = resolveSessionAgentId(sessionKey);
+  if (!caller || !sessionKey) {
+    return { allConversations: false, delegated: false, error: "LCM agent scope requires a valid host session key." };
+  }
+  const delegated = input.deps?.isSubagentSessionKey(sessionKey) === true;
+  const deny = (error: string): LcmConversationScope => ({ allConversations: false, delegated, error });
+  const mayReadArchive = (owner: string) => owner === caller || policy.archiveAccess?.some(
+    (grant) => grant.readerAgentId === caller && grant.archiveAgentId === owner,
+  );
+  const store = input.lcm.getConversationStore();
+
+  if (requestedArchive !== undefined) {
+    if (delegated || !isRecallAgentId(requestedArchive) || !mayReadArchive(requestedArchive)) {
+      return deny("Archive is outside the permitted recall scope.");
+    }
+    const ids = await store.getConversationIdsForAgent(requestedArchive, true);
+    const id = getRequestedConversationId(input.params);
+    if (id !== undefined) {
+      return ids.includes(id)
+        ? { conversationId: id, conversationIds: [id], allConversations: false, delegated, archiveAgentId: requestedArchive }
+        : deny("Conversation is outside this archive scope.");
+    }
+    return ids.length > 0
+      ? { conversationIds: ids, allConversations: true, delegated, archiveAgentId: requestedArchive }
+      : deny("No conversations are available in this archive scope.");
+  }
+
+  const scope = await resolveBaseLcmConversationScope(input);
+  if (scope.error) return scope;
+  let inheritedArchive: string | undefined;
+  if (scope.delegated) {
+    const grantId = resolveDelegatedExpansionGrantId(sessionKey);
+    const grant = grantId && getRuntimeExpansionAuthManager().getGrant(grantId);
+    if (!grant) return deny("Delegated LCM retrieval requires a valid grant.");
+    inheritedArchive = grant.archiveAgentId;
+    if (inheritedArchive !== undefined && (
+      resolveSessionAgentId(grant.issuerSessionId) !== caller || !mayReadArchive(inheritedArchive)
+    )) {
+      return deny("Archive is outside the permitted delegated recall scope.");
+    }
+  }
+  const allowed = new Set(await store.getConversationIdsForAgent(inheritedArchive ?? caller, inheritedArchive !== undefined));
+  if (scope.allConversations) {
+    return allowed.size > 0
+      ? { ...scope, conversationIds: [...allowed] }
+      : deny("No conversations are available in this agent scope.");
+  }
+  const ids = getLcmConversationIds(scope)?.filter((id) => allowed.has(id)) ?? [];
+  if (ids.length === 0 || (scope.conversationId !== undefined && !allowed.has(scope.conversationId))) {
+    return deny("No permitted conversation found in this agent scope. Use allConversations=true for agent-wide search.");
+  }
+  return {
+    ...scope,
+    // Archive grants cannot inherit the general child-session exception.
+    conversationIds: ids,
+    conversationId: scope.conversationId ?? (ids.length === 1 ? ids[0] : undefined),
+    archiveAgentId: inheritedArchive,
+  };
+}
+
 export function getLcmConversationIds(scope: LcmConversationScope): number[] | undefined {
   return scope.conversationIds ?? (scope.conversationId != null ? [scope.conversationId] : undefined);
+}
+
+function getRequestedConversationId(params: Record<string, unknown>): number | undefined {
+  // Strict tool schemas can send 0 for an absent optional argument.
+  const value = typeof params.conversationId === "number" ? Math.trunc(params.conversationId) : 0;
+  return Number.isFinite(value) && value > 0 ? value : undefined;
 }
 
 async function resolveBaseLcmConversationScope(input: {
@@ -152,16 +238,7 @@ async function resolveBaseLcmConversationScope(input: {
   const isolateCurrentSessionFamily = isIsolatedCronSessionKey(normalizedSessionKey);
   let allowedConversationIds: number[] = [];
 
-  // Conversation IDs start at 1. Strict tool schemas (e.g. OpenAI) fill every
-  // optional property, sending 0 for "not provided", so treat <= 0 as unset.
-  const requestedConversationId =
-    typeof params.conversationId === "number" && Number.isFinite(params.conversationId)
-      ? Math.trunc(params.conversationId)
-      : undefined;
-  const explicitConversationId =
-    requestedConversationId != null && requestedConversationId > 0
-      ? requestedConversationId
-      : undefined;
+  const explicitConversationId = getRequestedConversationId(params);
 
   if (isDelegatedSession) {
     const delegatedGrantId = resolveDelegatedExpansionGrantId(normalizedSessionKey!);

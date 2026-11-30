@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import manifest from "../openclaw.plugin.json" with { type: "json" };
+import { HERMES_ARCHIVE_CAUSE, resolveSessionAgentId } from "../src/agent-identity.js";
 import { resolveLcmConfig } from "../src/db/config.js";
 import { getLcmDbFeatures } from "../src/db/features.js";
 import { runLcmMigrations } from "../src/db/migration.js";
@@ -26,7 +27,7 @@ const ownKey = "agent:service:telegram:direct:alice";
 describe("principal policy configuration and identities", () => {
   it("keeps the default unrestricted and exposes the same schema", () => {
     expect(resolveLcmConfig({}).conversationScopePolicy).toEqual({ mode: "unrestricted", unrestrictedAgents: [] });
-    expect(manifest.configSchema.properties.conversationScopePolicy.properties.mode.enum).toEqual(["unrestricted", "principal"]);
+    expect(manifest.configSchema.properties.conversationScopePolicy.properties.mode.enum).toEqual(["unrestricted", "principal", "agent"]);
     expect(manifest.configSchema.properties.conversationScopePolicy.properties.mode.default).toBe("unrestricted");
     expect(manifest.configSchema.properties.conversationScopePolicy.additionalProperties).toBe(false);
     expect(resolveLcmConfig({}, { conversationScopePolicy: { mode: "principal", unrestrictedAgents: ["main", "main"] } }).conversationScopePolicy)
@@ -38,6 +39,29 @@ describe("principal policy configuration and identities", () => {
       expect(() => resolveLcmConfig({}, { conversationScopePolicy: policy })).toThrow("conversationScopePolicy");
     },
   );
+
+  it("loads exact directed archive pairs only in agent mode", () => {
+    const policy = { mode: "agent", archiveAccess: [{ readerAgentId: "service", archiveAgentId: "other" }] };
+    expect(resolveLcmConfig({}, { conversationScopePolicy: policy }).conversationScopePolicy)
+      .toEqual({ ...policy, unrestrictedAgents: [] });
+    expect(manifest.configSchema.properties.conversationScopePolicy.properties.archiveAccess.items.required)
+      .toEqual(["readerAgentId", "archiveAgentId"]);
+    expect(resolveSessionAgentId("agent:eva_2:discord:group:safe")).toBe("eva_2");
+    expect(resolveSessionAgentId("agent:Eva_2:main")).toBeUndefined();
+  });
+
+  it.each([
+    { mode: "agent", unrestrictedAgents: ["main"] },
+    { mode: "agent", archiveAccess: null },
+    { mode: "agent", archiveAccess: { service: "other" } },
+    { mode: "agent", archiveAccess: [{ readerAgentId: "service", archiveAgentId: "*" }] },
+    { mode: "agent", archiveAccess: [{ readerAgentId: "Service", archiveAgentId: "other" }] },
+    { mode: "agent", archiveAccess: [{ readerAgentId: "service", archiveAgentId: "other", wildcard: true }] },
+    { mode: "principal", archiveAccess: [{ readerAgentId: "service", archiveAgentId: "other" }] },
+    { archiveAccess: [{ readerAgentId: "service", archiveAgentId: "other" }] },
+  ])("rejects unsafe agent archive configuration %j", (policy) => {
+    expect(() => resolveLcmConfig({}, { conversationScopePolicy: policy })).toThrow("conversationScopePolicy");
+  });
 
   it.each([
     [ownKey, ownKey],
@@ -123,6 +147,11 @@ describe("principal-scoped recall with real SQLite stores", () => {
       channel: "agent:service:telegram:channel:alice",
       otherchannel: "agent:service:discord:direct:alice",
       otheragent: "agent:other:telegram:direct:alice",
+      othergroup: "agent:other:discord:group:board",
+      otherarchive: "agent:other:hermes-archive:a",
+      otherordinaryarchive: "agent:other:hermes-archive:unmarked",
+      ownimport: "agent:service:hermes-archive:b",
+      third: "agent:third:main",
       unknown: undefined,
     };
     for (const [label, sessionKey] of Object.entries(keys)) {
@@ -135,6 +164,10 @@ describe("principal-scoped recall with real SQLite stores", () => {
       writeFileSync(storageUri, `policyfact ${label}`);
       await summaries.insertLargeFile({ fileId: `file_${label}`, conversationId, storageUri, mimeType: "text/plain", byteSize: 32 });
       if (label === "archive") await conversations.archiveConversation(conversationId, "manual-reset");
+      if (label === "otherordinaryarchive") await conversations.archiveConversation(conversationId, "manual-reset");
+      if (["otherarchive", "ownimport"].includes(label)) {
+        await conversations.archiveConversation(conversationId, HERMES_ARCHIVE_CAUSE);
+      }
     }
   });
 
@@ -334,6 +367,160 @@ describe("principal-scoped recall with real SQLite stores", () => {
     const result = await describeItem(key).execute("invalid", { id: "sum_own", allConversations: true });
     expect(JSON.stringify(result)).toMatch(/requires a valid grant|authorization failed/);
     expect(JSON.stringify(result)).not.toContain("policyfact own");
+  });
+
+  function agentPolicy(grant = false) {
+    deps.config.conversationScopePolicy = resolveLcmConfig({}, {
+      conversationScopePolicy: {
+        mode: "agent",
+        archiveAccess: grant ? [{ readerAgentId: "service", archiveAgentId: "other" }] : [],
+      },
+    }).conversationScopePolicy;
+  }
+
+  const directions = [
+    { key: ownKey, owner: "service", own: "group", imported: "ownimport", foreign: "otheragent", foreignArchive: "otherarchive" },
+    { key: "agent:other:telegram:direct:alice", owner: "other", own: "othergroup", imported: "otherarchive", foreign: "own", foreignArchive: "ownimport" },
+  ];
+
+  for (const { key, owner, own, imported, foreign, foreignArchive } of directions) {
+    it.each(["regex", "full_text"])(`${owner} bounded %s recall includes own groups and imports only`, async (mode) => {
+      agentPolicy(true);
+      const current = JSON.stringify(await grep(key).execute("current", { pattern: "policyfact", mode }));
+      const all = JSON.stringify(await grep(key).execute("all", { pattern: "policyfact", mode, allConversations: true }));
+      expect(current).not.toContain(`sum_${own}"`);
+      expect(all).toContain(`sum_${own}"`);
+      expect(all).toContain(`sum_${imported}"`);
+      for (const forbidden of [foreign, foreignArchive, "third", "unknown"]) {
+        expect(all).not.toContain(`sum_${forbidden}"`);
+        expect(all).not.toContain(`policyfact ${forbidden}"`);
+      }
+    });
+
+    it(`${owner} rejects foreign conversation and summary IDs before delegation`, async () => {
+      agentPolicy();
+      const search = vi.spyOn(retrieval, "grep");
+      for (const tool of [grep(key), describeItem(key), expandQuery(key)]) {
+        const result = await tool.execute("explicit", {
+          pattern: "policyfact", id: `sum_${foreign}`, summaryIds: [`sum_${foreign}`],
+          prompt: "Recall", conversationId: ids[foreign], allConversations: true,
+        });
+        expect(result.details).toMatchObject({ error: expect.stringContaining("agent scope") });
+      }
+      const denied = await expandQuery(key).execute("summary", {
+        summaryIds: [`sum_${own}`, `sum_${foreign}`], prompt: "Recall", allConversations: true,
+      });
+      expect(denied.details).toMatchObject({ error: expect.stringContaining("Summary not found") });
+      expect(search).not.toHaveBeenCalled();
+      expect(deps.callGateway).not.toHaveBeenCalled();
+    });
+
+    it(`${owner} scopes direct describe and both file paths before opening files`, async () => {
+      agentPolicy();
+      const getFile = vi.spyOn(summaries, "getLargeFile");
+      const declined = await describeItem(key).execute("file", { id: `file_${foreignArchive}`, expandFile: true, allConversations: true });
+      expect(declined.details).toMatchObject({ error: expect.stringContaining("Not found") });
+      expect(getFile).not.toHaveBeenCalled();
+      const foreignSummary = await describeItem(key).execute("summary", { id: `sum_${foreign}`, allConversations: true });
+      expect(foreignSummary.details).toMatchObject({ error: expect.stringContaining("Not found") });
+      const ownFile = await describeItem(key).execute("own-file", { id: `file_${imported}`, expandFile: true, allConversations: true });
+      expect(JSON.stringify(ownFile)).toContain(`policyfact ${imported}`);
+      const search = await grep(key).execute("search-files", {
+        pattern: "policyfact", scope: "files", fileIds: [`file_${imported}`, `file_${foreignArchive}`], allConversations: true,
+      });
+      expect(JSON.stringify(search)).toContain(`policyfact ${imported}`);
+      expect(JSON.stringify(search)).not.toContain(`policyfact ${foreignArchive}`);
+      expect(getFile.mock.calls.map(([id]) => id)).toEqual([`file_${imported}`, `file_${imported}`]);
+    });
+
+    it(`${owner} intersects a delegated grant with owner scope for all four tools`, async () => {
+      agentPolicy();
+      const childKey = `agent:${owner}:subagent:fixture`;
+      await createDelegatedExpansionGrant({ delegatedSessionKey: childKey, issuerSessionId: key,
+        allowedConversationIds: [ids[own]!, ids[foreign]!], tokenCap: 1_000 });
+      const searched = await grep(childKey).execute("search", { pattern: "policyfact", allConversations: true });
+      expect(JSON.stringify(searched)).toContain(`sum_${own}"`);
+      expect(JSON.stringify(searched)).not.toContain(`sum_${foreign}"`);
+      const described = await describeItem(childKey).execute("describe", { id: `file_${foreign}`, expandFile: true, allConversations: true });
+      expect(described.details).toMatchObject({ error: expect.stringContaining("Not found") });
+      const child = createLcmExpandTool({ deps, lcm, sessionKey: childKey });
+      const permitted = await child.execute("expand", { summaryIds: [`sum_${own}`], allConversations: true, includeMessages: true });
+      expect(permitted.details).toMatchObject({ citedIds: [`sum_${own}`] });
+      const denied = await child.execute("expand", { summaryIds: [`sum_${foreign}`], conversationId: ids[foreign] });
+      expect(denied.details).toMatchObject({ error: expect.stringContaining("agent scope") });
+      const foreignSeed = await child.execute("expand", { summaryIds: [`sum_${foreign}`], conversationId: ids[own] });
+      expect(JSON.stringify(foreignSeed)).not.toContain(`policyfact ${foreign}"`);
+      const foreignQuery = await expandQuery(childKey).execute("expand-query", {
+        summaryIds: [`sum_${foreign}`], prompt: "Recall", allConversations: true,
+      });
+      expect(foreignQuery.details).toMatchObject({ error: expect.any(String) });
+      expect(deps.callGateway).not.toHaveBeenCalled();
+    });
+
+    it(`${owner} delegates own group and imported summaries to real child recall`, async () => {
+      agentPolicy();
+      const result = await expandQuery(key).execute("own", { summaryIds: [`sum_${own}`, `sum_${imported}`], prompt: "Recall", allConversations: true });
+      expect(result.details).toMatchObject({ sourceConversationIds: expect.arrayContaining([ids[own], ids[imported]]) });
+      expect(replies.size).toBe(2);
+    });
+  }
+
+  it("does not mix normal lookup with a directed named archive; only the marked inactive import qualifies", async () => {
+    agentPolicy(true);
+    const normal = await grep().execute("normal", { pattern: "policyfact", allConversations: true });
+    expect(JSON.stringify(normal)).not.toContain("sum_otherarchive");
+    const named = await grep().execute("named", { pattern: "policyfact", archiveAgentId: "other" });
+    expect(named.details).toMatchObject({ messages: [{ conversationId: ids.otherarchive }], summaries: [{ conversationId: ids.otherarchive }] });
+    for (const id of [ids.otheragent, ids.otherordinaryarchive, ids.own]) {
+      const foreign = await grep().execute("wrong", { pattern: "policyfact", archiveAgentId: "other", conversationId: id });
+      expect(foreign.details).toMatchObject({ error: expect.stringContaining("archive scope") });
+    }
+    for (const [caller, archiveAgentId] of [["agent:other:main", "service"], ["agent:third:main", "other"], [ownKey, "*"]] as const) {
+      const foreign = await grep(caller).execute("denied", { pattern: "policyfact", archiveAgentId });
+      expect(foreign.details).toMatchObject({ error: expect.stringContaining("permitted recall scope") });
+    }
+    const file = await describeItem().execute("file", { id: "file_otherarchive", expandFile: true, archiveAgentId: "other" });
+    expect(JSON.stringify(file)).toContain("policyfact otherarchive");
+    const deniedFile = await describeItem().execute("file", { id: "file_otherordinaryarchive", expandFile: true, archiveAgentId: "other" });
+    expect(deniedFile.details).toMatchObject({ error: expect.stringContaining("Not found") });
+    const expanded = await expandQuery().execute("named", { summaryIds: ["sum_otherarchive"], prompt: "Recall", archiveAgentId: "other" });
+    expect(expanded.details).toMatchObject({ sourceConversationIds: [ids.otherarchive], citedIds: ["sum_otherarchive"] });
+  });
+
+  it("an archive child must have the persisted explicit intent, matching issuer, and still-active config grant", async () => {
+    agentPolicy(true);
+    const childKey = "agent:service:subagent:archive";
+    const child = createLcmExpandTool({ deps, lcm, sessionKey: childKey });
+    const params = { conversationId: ids.otherarchive, summaryIds: ["sum_otherarchive"] };
+    const grantOptions = { delegatedSessionKey: childKey, issuerSessionId: ownKey,
+      allowedConversationIds: [ids.otherarchive!, ids.otherordinaryarchive!, ids.own!], tokenCap: 1_000 };
+    await createDelegatedExpansionGrant(grantOptions);
+    expect((await child.execute("legacy", params)).details).toMatchObject({ error: expect.any(String) });
+    await createDelegatedExpansionGrant({ ...grantOptions, archiveAgentId: "other", issuerSessionId: "agent:third:main" });
+    expect((await child.execute("foreign-issuer", params)).details).toMatchObject({ error: expect.any(String) });
+    await createDelegatedExpansionGrant({ ...grantOptions, archiveAgentId: "other" });
+    expect((await child.execute("allowed", { ...params, query: "policyfact" })).details).toMatchObject({ citedIds: ["sum_otherarchive"] });
+    expect((await child.execute("switch", { ...params, archiveAgentId: "service" })).details).toMatchObject({ error: expect.any(String) });
+    const archive = await grep(childKey).execute("allowed", { pattern: "policyfact", allConversations: true });
+    expect(archive.details).toMatchObject({ messages: [{ conversationId: ids.otherarchive }] });
+    agentPolicy(false);
+    expect((await child.execute("removed", params)).details).toMatchObject({ error: expect.any(String) });
+  });
+
+  it("rejects untrusted identities, unowned rows and lookalike namespaces", async () => {
+    agentPolicy();
+    const lookup = vi.spyOn(retrieval, "grep");
+    const caller = createLcmGrepTool({ deps, lcm, sessionId: ownKey });
+    expect((await caller.execute("spoof", { pattern: "policyfact", allConversations: true, sessionKey: ownKey })).details)
+      .toMatchObject({ error: expect.stringContaining("host session key") });
+    expect((await grep().execute("unowned", { pattern: "policyfact", conversationId: ids.unknown })).details)
+      .toMatchObject({ error: expect.any(String) });
+    expect(lookup).not.toHaveBeenCalled();
+    for (const key of ["agent:svc_:main", "agent:svc-:main", "agent:svc_x:main", "agent:SVC_:main", "agent:svc_:"]) {
+      await conversations.createConversation({ sessionId: key, sessionKey: key });
+    }
+    const exact = await conversations.getConversationBySessionKey("agent:svc_:main");
+    expect(await conversations.getConversationIdsForAgent("svc_")).toEqual([exact?.conversationId]);
   });
 
   it("matches unusual agent keys exactly and escapes SQL LIKE metacharacters", async () => {

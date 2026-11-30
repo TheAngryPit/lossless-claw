@@ -18,6 +18,7 @@ import {
   type SearchOutcome,
   type SearchScanLimits,
 } from "./search-scan.js";
+import { HERMES_ARCHIVE_CAUSE, isRecallAgentId, resolveSessionAgentId } from "../agent-identity.js";
 import { resolveSessionPrincipal } from "../session-principal.js";
 import {
   parseOpenClawSenderMetadata,
@@ -202,17 +203,15 @@ export type ConversationRecord = {
 /** Normalized provenance for a conversation archive, set at the archive funnel. */
 export type ArchiveCause =
   | "manual-reset"
+  | typeof HERMES_ARCHIVE_CAUSE
   | "session-deleted"
   | "session-end"
   | "rollover-fallback"
   | "cron-rotation";
 
-// Causes the rollover-split doctor must never auto-restore. Ships with
-// `manual-reset` only: a deliberate operator wipe is rock-solid intent. The other
-// causes are recorded but stay merge-eligible because the safe direction is
-// over-restore (today's behavior); promoting `session-deleted` once the host
-// deletion contract is confirmed is a one-line follow-up.
-export const DELIBERATE_ARCHIVE_CAUSES: ReadonlySet<ArchiveCause> = new Set(["manual-reset"]);
+// Causes the rollover-split doctor must never auto-restore: both deliberate
+// resets and explicitly imported archives must stay detached from live sessions.
+export const DELIBERATE_ARCHIVE_CAUSES: ReadonlySet<ArchiveCause> = new Set(["manual-reset", HERMES_ARCHIVE_CAUSE]);
 
 export type MessageSearchInput = {
   conversationId?: ConversationId;
@@ -600,6 +599,23 @@ export class ConversationStore {
     ).all(principal, `${escaped}:%`) as Array<{ conversation_id: number; session_key: string }>;
     return rows
       .filter((row) => resolveSessionPrincipal(row.session_key) === principal)
+      .map((row) => row.conversation_id);
+  }
+
+  /** Match an exact agent namespace, including inactive segments; archives additionally require import provenance. */
+  async getConversationIdsForAgent(agentId: string, archiveOnly = false): Promise<ConversationId[]> {
+    if (!isRecallAgentId(agentId)) return [];
+    // GLOB is case-sensitive, uses the session_key index, and the validated
+    // agent ID cannot contain a GLOB metacharacter (underscore is literal).
+    const rows = this.db.prepare(
+      `SELECT conversation_id, session_key FROM conversations
+       WHERE session_key GLOB ?
+       AND (? = 0 OR (active = 0 AND archive_cause = ?))`,
+    ).all(`agent:${agentId}:*`, Number(archiveOnly), HERMES_ARCHIVE_CAUSE) as Array<{
+      conversation_id: number; session_key: string;
+    }>;
+    return rows
+      .filter((row) => resolveSessionAgentId(row.session_key) === agentId)
       .map((row) => row.conversation_id);
   }
 
