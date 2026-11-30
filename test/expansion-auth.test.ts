@@ -59,12 +59,12 @@ describe("ExpansionAuthManager", () => {
     const db = new DatabaseSync(":memory:");
     try {
       const before = new ExpansionAuthManager(db);
-      const legacy = await before.createGrant({ issuerSessionId: "agent:k:main", allowedConversationIds: [1] });
-      await before.bindSession("agent:k:subagent:legacy", legacy.grantId);
+      const legacy = await before.createGrant({ issuerSessionId: "agent:reader:main", allowedConversationIds: [1] });
+      await before.bindSession("agent:reader:subagent:legacy", legacy.grantId);
       db.exec("ALTER TABLE lcm_expansion_grants DROP COLUMN archive_agent_id");
       const after = new ExpansionAuthManager(db);
       expect(after.getGrant(legacy.grantId)).toEqual(legacy);
-      const archive = await after.createGrant({ issuerSessionId: "agent:k:main", allowedConversationIds: [2], archiveAgentId: "eva" });
+      const archive = await after.createGrant({ issuerSessionId: "agent:reader:main", allowedConversationIds: [2], archiveAgentId: "archive-owner" });
       const reloaded = new ExpansionAuthManager(db);
       expect(reloaded.getGrant(archive.grantId)).toEqual(archive);
       expect(reloaded.getGrant(legacy.grantId)?.archiveAgentId).toBeUndefined();
