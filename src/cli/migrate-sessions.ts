@@ -21,6 +21,7 @@ function usage(): string {
     "  --hermes-session-id <id> Select exactly one Hermes source session",
     "  --session-id <id>       Explicit destination session id (Codex/Hermes)",
     "  --session-key <key>     Explicit destination session key (Codex/Hermes)",
+    "  --hermes-archive-agent <id> Owner of a detached Hermes archive; replaces --session-key",
     "  --apply                 Write changes after creating a database backup",
     "  --limit <n>             Limit scanned files",
     "  --since <iso-date>      Include files modified at/after the date",
@@ -30,6 +31,7 @@ function usage(): string {
     "",
     "Examples:",
     "  lossless-claw-migrate-sessions --source-format hermes --file /path/to/state.db --hermes-session-id <source-id> --db /path/to/lcm.db --session-id <destination-id> --session-key agent:main:imported --json",
+    "  lossless-claw-migrate-sessions --source-format hermes --file /path/to/state.db --hermes-session-id <source-id> --db /path/to/lcm.db --session-id <destination-id> --hermes-archive-agent eva --json",
     "  # Review the dry-run, then repeat with --apply to write changes.",
   ].join("\n");
 }
@@ -83,6 +85,10 @@ function parseArgs(argv: string[]): CliOptions {
         options.hermesSessionId = requireValue(argv, idx, arg);
         idx += 1;
         break;
+      case "--hermes-archive-agent":
+        options.hermesArchiveAgent = requireValue(argv, idx, arg);
+        idx += 1;
+        break;
       case "--session-key":
         options.sessionKey = requireValue(argv, idx, arg);
         idx += 1;
@@ -128,8 +134,11 @@ function parseArgs(argv: string[]): CliOptions {
     if ((options.files?.length ?? 0) !== 1 || (options.sessionDirs?.length ?? 0) > 0) {
       throw new Error(label + " import requires exactly one --file and does not accept --sessions-dir.");
     }
-    if (!options.sessionId?.trim() || !options.sessionKey?.trim()) {
-      throw new Error(label + " import requires --session-id and --session-key.");
+    if (!options.sessionId?.trim()) {
+      throw new Error(label + " import requires --session-id.");
+    }
+    if (options.sourceFormat === "codex" && !options.sessionKey?.trim()) {
+      throw new Error("Codex import requires --session-key.");
     }
   }
   return options;

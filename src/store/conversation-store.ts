@@ -1,5 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
+import { HERMES_ARCHIVE_CAUSE } from "../agent-identity.js";
 import {
   invalidatePendingContextPositions,
   resequenceContextItemsInTransaction,
@@ -201,17 +202,15 @@ export type ConversationRecord = {
 /** Normalized provenance for a conversation archive, set at the archive funnel. */
 export type ArchiveCause =
   | "manual-reset"
+  | typeof HERMES_ARCHIVE_CAUSE
   | "session-deleted"
   | "session-end"
   | "rollover-fallback"
   | "cron-rotation";
 
-// Causes the rollover-split doctor must never auto-restore. Ships with
-// `manual-reset` only: a deliberate operator wipe is rock-solid intent. The other
-// causes are recorded but stay merge-eligible because the safe direction is
-// over-restore (today's behavior); promoting `session-deleted` once the host
-// deletion contract is confirmed is a one-line follow-up.
-export const DELIBERATE_ARCHIVE_CAUSES: ReadonlySet<ArchiveCause> = new Set(["manual-reset"]);
+// Causes the rollover-split doctor must never auto-restore: both deliberate
+// resets and explicitly imported archives must stay detached from live sessions.
+export const DELIBERATE_ARCHIVE_CAUSES: ReadonlySet<ArchiveCause> = new Set(["manual-reset", HERMES_ARCHIVE_CAUSE]);
 
 export type MessageSearchInput = {
   conversationId?: ConversationId;

@@ -161,11 +161,20 @@ lossless-claw-migrate-sessions \
 
 Hermes mode opens the source read-only and reads exactly that session, in stored
 row-id order (timestamps are epoch seconds). It accepts one `--file` and requires
-both destination binding flags; it does not discover other sessions or accept
+`--session-id` and an agent-owned `--session-key`; it does not discover other sessions or accept
 `--sessions-dir`, `--limit` or `--since`. Hidden or archived sessions are included
 when explicitly selected. Parent/compression-lineage sessions are not followed.
 Use a quiescent database or a consistent SQLite backup including committed WAL
 data; copying only the main file of an active WAL database can omit history.
+
+For a detached, agent-owned archive, replace `--session-key` with
+`--hermes-archive-agent eva`. Use a fresh destination `--session-id`, not a live
+OpenClaw session ID. The importer assigns a stable key in Eva's agent namespace
+and records the conversation as an inactive, deliberate Hermes archive in the
+same transaction as the import. Repeat the same options for verified append-only
+replay. Existing native sessions and archives belonging to another agent are not
+rebound. Use agent-scoped recall and a directed grant for intentional read access
+from another agent; importing alone does not configure recall permissions.
 
 User, assistant and tool rows, including compacted originals, become searchable
 messages and structured parts. System/session-meta rows, compression summaries,

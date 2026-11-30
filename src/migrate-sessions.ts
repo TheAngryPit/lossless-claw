@@ -1,8 +1,10 @@
+import { createHash } from "node:crypto";
 import { constants, type Dirent } from "node:fs";
 import { access, mkdir, readdir, stat } from "node:fs/promises";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
+import { HERMES_ARCHIVE_CAUSE, isRecallAgentId, resolveSessionAgentId } from "./agent-identity.js";
 import { closeLcmConnection, createLcmDatabaseConnection } from "./db/connection.js";
 import { runLcmMigrations } from "./db/migration.js";
 import { buildMessageParts, filterPersistableMessages, toStoredMessage, type StoredMessage } from "./message-content.js";
@@ -50,11 +52,12 @@ export type MigrationFileResult = {
 
 export type SessionMigrationOptions = {
   sourceFormat?: SessionSourceFormat;
-  /** Required external-source destination binding. */
+  /** Required external-source destination ID. */
   sessionId?: string;
-  /** Required external-source destination binding. */
+  /** Explicit host session key, or omit in favor of a detached Hermes archive. */
   sessionKey?: string;
   hermesSessionId?: string;
+  hermesArchiveAgent?: string;
   dbPath?: string;
   stateDir?: string;
   sessionDirs?: string[];
@@ -87,6 +90,7 @@ type PreparedSessionFile = {
   sourceFormat: SessionSourceFormat;
   codex?: CodexTranscript;
   hermes?: HermesTranscript;
+  detachedHermesArchive?: boolean;
   warnings: string[];
   stat: {
     size: number;
@@ -256,7 +260,8 @@ async function prepareSessionFile(
     try {
       const hermes = readHermesTranscript(file, options.hermesSessionId!.trim());
       return {
-        file, sessionId: options.sessionId!.trim(), sessionKey: options.sessionKey!.trim(),
+        file, sessionId: options.sessionId!.trim(), sessionKey: resolveHermesDestinationKey(options),
+        detachedHermesArchive: options.hermesArchiveAgent !== undefined,
         sessionHeaderId: hermes.sessionId, sourceFormat: "hermes", hermes,
         messages: [], stat: fileStat, warnings: hermes.warnings,
       };
@@ -417,6 +422,46 @@ class MigrationImportError extends Error {
   constructor(readonly reason: string, message: string) {
     super(message);
   }
+}
+
+const HERMES_ARCHIVE_SESSION_KIND = "hermes-archive";
+
+function resolveHermesDestinationKey(options: SessionMigrationOptions): string {
+  const owner = options.hermesArchiveAgent;
+  if (owner !== undefined) {
+    if (!isRecallAgentId(owner) || options.sessionKey !== undefined) {
+      throw new Error("--hermes-archive-agent requires a canonical agent ID and cannot be combined with --session-key.");
+    }
+    const binding = createHash("sha256").update(options.sessionId!.trim()).digest("hex");
+    return `agent:${owner}:${HERMES_ARCHIVE_SESSION_KIND}:${binding}`;
+  }
+  const key = options.sessionKey?.trim();
+  if (!key || !resolveSessionAgentId(key) || key.split(":")[2] === HERMES_ARCHIVE_SESSION_KIND) {
+    throw new Error("Hermes import requires an agent-owned --session-key (agent:<id>:...), or --hermes-archive-agent for a detached archive.");
+  }
+  return key;
+}
+
+async function getOrCreateHermesArchive(
+  db: DatabaseSync,
+  store: ConversationStore,
+  sessionId: string,
+  sessionKey: string,
+  title: string,
+) {
+  // The lookup includes inactive rows and rejects collisions by either binding.
+  // Do not repurpose native rows, even empty ones, or rebind another owner's archive.
+  const rows = db.prepare(
+    `SELECT conversation_id, session_id, session_key, active, archive_cause
+       FROM conversations WHERE session_id = ? OR session_key = ? LIMIT 2`,
+  ).all(sessionId, sessionKey);
+  if (rows.length === 0) return store.createConversation({ sessionId, sessionKey, title });
+  const row = rows[0]!;
+  if (rows.length !== 1 || row.session_id !== sessionId || row.session_key !== sessionKey ||
+      row.active !== 0 || row.archive_cause !== HERMES_ARCHIVE_CAUSE) {
+    throw new MigrationImportError("hermes-archive-binding-conflict", "Hermes archive destination conflicts with an existing session binding; choose a fresh destination ID.");
+  }
+  return (await store.getConversation(Number(row.conversation_id)))!;
 }
 
 type PersistedCodexSourceRow = {
@@ -683,12 +728,19 @@ async function importPreparedFile(
     let existingCount: number;
     if (prepared.hermes) {
       const sessionKey = prepared.sessionKey!;
-      const bySessionId = await conversationStore.getConversationForSession({ sessionId: prepared.sessionId });
-      const bySessionKey = await conversationStore.getConversationForSession({ sessionKey });
-      assertCodexDestinationBinding(bySessionId, bySessionKey, prepared.sessionId, sessionKey);
-      conversation = await conversationStore.getOrCreateConversation(prepared.sessionId, {
-        title: "Imported Hermes session " + prepared.hermes.sessionId, sessionKey,
-      });
+      const title = "Imported Hermes session " + prepared.hermes.sessionId;
+      if (prepared.detachedHermesArchive) {
+        conversation = await getOrCreateHermesArchive(db, conversationStore, prepared.sessionId, sessionKey, title);
+      } else {
+        const bySessionId = await conversationStore.getConversationForSession({ sessionId: prepared.sessionId });
+        const bySessionKey = await conversationStore.getConversationForSession({ sessionKey });
+        assertCodexDestinationBinding(bySessionId, bySessionKey, prepared.sessionId, sessionKey);
+        const archivedBinding = await conversationStore.getConversationBySessionId(prepared.sessionId);
+        if (archivedBinding?.sessionKey?.split(":")[2] === HERMES_ARCHIVE_SESSION_KIND) {
+          throw new MigrationImportError("hermes-archive-binding-conflict", "A detached Hermes archive already uses this destination ID.");
+        }
+        conversation = await conversationStore.getOrCreateConversation(prepared.sessionId, { title, sessionKey });
+      }
       existingCount = await conversationStore.getMessageCount(conversation.conversationId);
       assertHermesSourceUnchanged(prepared.file, prepared.hermes);
     } else if (prepared.codex) {
@@ -900,6 +952,9 @@ async function importPreparedFile(
       await persistHermesArchives(db, summaryStore, conversation.conversationId, prepared.hermes, stateDir);
       assertHermesSourceUnchanged(prepared.file, prepared.hermes);
       updateHermesReceipt(db, conversation.conversationId, prepared.hermes);
+      if (prepared.detachedHermesArchive) {
+        await conversationStore.archiveConversation(conversation.conversationId, HERMES_ARCHIVE_CAUSE);
+      }
     }
     if (prepared.codex) {
       const sourceCheck = await hashCodexSource(prepared.file);
@@ -976,6 +1031,9 @@ function validateSessionMigrationOptions(options: SessionMigrationOptions): Sess
   if (sourceFormat !== "hermes" && options.hermesSessionId !== undefined) {
     throw new Error("--hermes-session-id is only valid with --source-format hermes.");
   }
+  if (sourceFormat !== "hermes" && options.hermesArchiveAgent !== undefined) {
+    throw new Error("--hermes-archive-agent is only valid with --source-format hermes.");
+  }
   if (sourceFormat === "hermes" && !options.hermesSessionId?.trim()) {
     throw new Error("Hermes import requires --hermes-session-id <source-session-id>.");
   }
@@ -988,9 +1046,10 @@ function validateSessionMigrationOptions(options: SessionMigrationOptions): Sess
   const sessionId = options.sessionId?.trim();
   const sessionKey = options.sessionKey?.trim();
   const label = sourceFormat === "hermes" ? "Hermes" : "Codex";
-  if (!sessionId || !sessionKey) {
+  if (!sessionId || (sourceFormat === "codex" && !sessionKey)) {
     throw new Error(label + " import requires explicit --session-id and --session-key destination binding.");
   }
+  if (sourceFormat === "hermes") resolveHermesDestinationKey(options);
   if ((options.files?.length ?? 0) !== 1 || (options.sessionDirs?.length ?? 0) > 0) {
     throw new Error(label + " import requires exactly one --file and does not accept --sessions-dir.");
   }

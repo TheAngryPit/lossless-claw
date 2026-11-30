@@ -54,6 +54,22 @@ it("dry-runs, imports all 260 records, safely replays and rejects changed histor
   } finally { destination.close(); }
 });
 
+it("imports into an explicit detached archive with the actual CLI", () => {
+  const target = join(root, "archive.db");
+  const input = args.map((arg) => arg === dbPath ? target : arg === "--session-key" ? "--hermes-archive-agent" : arg === "agent:main:hermes" ? "eva" : arg);
+  const dryRun = run([], input);
+  expect(dryRun.status).toBe(0);
+  expect(existsSync(target)).toBe(false);
+  const applied = run(["--apply"], input);
+  expect(applied.status).toBe(0);
+  const db = new DatabaseSync(target, { readOnly: true });
+  try {
+    expect(db.prepare("SELECT session_key, active, archive_cause FROM conversations").get()).toMatchObject({
+      session_key: expect.stringMatching(/^agent:eva:hermes-archive:/), active: 0, archive_cause: "hermes-import",
+    });
+  } finally { db.close(); }
+});
+
 
 it("streams an aggregate larger than V8's string ceiling within a 128 MiB heap", () => {
   const large = join(root, "oversized.db");
