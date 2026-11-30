@@ -1,6 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
-import { HERMES_ARCHIVE_CAUSE } from "../agent-identity.js";
 import {
   invalidatePendingContextPositions,
   resequenceContextItemsInTransaction,

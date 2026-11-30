@@ -11,6 +11,12 @@ import { HERMES_INLINE_BYTES, hermesPrefixHash, iterateHermesRows, iterateHermes
 import { closeLcmConnection, createLcmDatabaseConnection } from "../src/db/connection.js";
 import { ConversationStore } from "../src/store/conversation-store.js";
 import { resolveSessionAgentId, HERMES_ARCHIVE_CAUSE } from "../src/agent-identity.js";
+import { resolveLcmConfig } from "../src/db/config.js";
+import type { LcmContextEngine } from "../src/engine.js";
+import { RetrievalEngine } from "../src/retrieval.js";
+import { createLcmGrepTool } from "../src/tools/lcm-grep-tool.js";
+import { createLcmDescribeTool } from "../src/tools/lcm-describe-tool.js";
+import type { LcmDependencies } from "../src/types.js";
 
 const roots: string[] = [];
 function fixture() {
@@ -39,6 +45,52 @@ afterEach(() => {
 });
 
 describe("Hermes selected-session import", () => {
+  it("searches real imported archives and externalized files only under the intended owner or named grant", async () => {
+    const f = fixture();
+    f.db.exec("UPDATE messages SET content = 'alma canary' WHERE session_id = 'other'");
+    f.db.prepare("INSERT INTO messages(session_id,role,content,timestamp) VALUES ('selected','user',?,1002)")
+      .run("evafilecanary " + "x".repeat(HERMES_INLINE_BYTES + 1));
+    f.db.close();
+    const opts = { ...f.options, sessionKey: undefined, apply: true };
+    expect(await runSessionMigration({ ...opts, hermesArchiveAgent: "eva", sessionId: "eva-destination" }))
+      .toMatchObject({ errorFiles: 0, importedMessages: 2 });
+    expect(await runSessionMigration({ ...opts, hermesSessionId: "other", hermesArchiveAgent: "alma", sessionId: "alma-destination" }))
+      .toMatchObject({ errorFiles: 0, importedMessages: 1 });
+    const db = new DatabaseSync(f.dbPath);
+    try {
+      const conversations = new ConversationStore(db);
+      const summaries = new SummaryStore(db);
+      const retrieval = new RetrievalEngine(conversations, summaries);
+      const largeFilesDir = join(f.root, "lcm-files");
+      const lcm = { timezone: "UTC", configView: { largeFilesDir }, getRetrieval: () => retrieval,
+        getConversationStore: () => conversations } as LcmContextEngine;
+      const deps = { config: resolveLcmConfig({}, { conversationScopePolicy: {
+        mode: "agent", archiveAccess: [{ readerAgentId: "k", archiveAgentId: "eva" }],
+      } }), isSubagentSessionKey: () => false, log: { warn: vi.fn() } } as unknown as LcmDependencies;
+      const native = await conversations.createConversation({ sessionId: "k-live", sessionKey: "agent:k:main" });
+      await conversations.createMessage({ conversationId: native.conversationId, seq: 1, role: "user", content: "local canary", tokenCount: 2 });
+      const search = (agent: string, params = {}) => createLcmGrepTool({ deps, lcm, sessionKey: `agent:${agent}:main` })
+        .execute("search", { pattern: "canary", mode: "full_text", scope: "messages", allConversations: true, ...params });
+      const eva = query(f.dbPath, "SELECT conversation_id FROM conversations WHERE session_id='eva-destination'")[0]!.conversation_id;
+      const alma = query(f.dbPath, "SELECT conversation_id FROM conversations WHERE session_id='alma-destination'")[0]!.conversation_id;
+      expect((await search("k", { allConversations: false })).details).toMatchObject({ messages: [{ conversationId: native.conversationId }] });
+      expect((await search("k")).details).toMatchObject({ messages: [{ conversationId: native.conversationId }] });
+      expect((await search("eva")).details).toMatchObject({ messages: [{ conversationId: eva }] });
+      expect((await search("alma")).details).toMatchObject({ messages: [{ conversationId: alma }] });
+      expect((await search("k", { archiveAgentId: "eva" })).details).toMatchObject({ messages: [{ conversationId: eva }] });
+      for (const agent of ["alma", "aegis", "scout"]) {
+        expect((await search(agent, { archiveAgentId: "eva" })).details).toMatchObject({ error: expect.any(String) });
+      }
+      const fileId = String(query(f.dbPath, "SELECT file_id FROM large_files WHERE mime_type='text/plain'")[0]!.file_id);
+      const described = (agent: string, params = {}) => createLcmDescribeTool({ deps, lcm, sessionKey: `agent:${agent}:main` })
+        .execute("describe", { id: fileId, expandFile: true, expandFileMaxBytes: 128, allConversations: true, ...params });
+      expect((await described("k")).details).toMatchObject({ error: expect.stringContaining("Not found") });
+      expect((await described("alma")).details).toMatchObject({ error: expect.stringContaining("Not found") });
+      expect(JSON.stringify(await described("eva"))).toContain("evafilecanary");
+      expect(JSON.stringify(await described("k", { archiveAgentId: "eva" }))).toContain("evafilecanary");
+    } finally { db.close(); }
+  });
+
   it("creates a detached owned archive and safely replays appended source rows", async () => {
     const f = fixture(); f.db.close();
     const options = { ...f.options, sessionKey: undefined, hermesArchiveAgent: "eva", apply: true };
