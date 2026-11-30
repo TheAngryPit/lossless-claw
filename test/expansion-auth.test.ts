@@ -1,3 +1,4 @@
+import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it, vi, beforeEach } from "vitest";
 import type { ExpansionRequest, ExpansionResult } from "../src/expansion.js";
 import type { RetrievalEngine, ExpandResult, GrepResult } from "../src/retrieval.js";
@@ -53,6 +54,22 @@ describe("ExpansionAuthManager", () => {
   });
 
   // ── createGrant ──────────────────────────────────────────────────────────
+
+  it("preserves legacy grants and persists explicit archive intent across reloads", async () => {
+    const db = new DatabaseSync(":memory:");
+    try {
+      const before = new ExpansionAuthManager(db);
+      const legacy = await before.createGrant({ issuerSessionId: "agent:k:main", allowedConversationIds: [1] });
+      await before.bindSession("agent:k:subagent:legacy", legacy.grantId);
+      db.exec("ALTER TABLE lcm_expansion_grants DROP COLUMN archive_agent_id");
+      const after = new ExpansionAuthManager(db);
+      expect(after.getGrant(legacy.grantId)).toEqual(legacy);
+      const archive = await after.createGrant({ issuerSessionId: "agent:k:main", allowedConversationIds: [2], archiveAgentId: "eva" });
+      const reloaded = new ExpansionAuthManager(db);
+      expect(reloaded.getGrant(archive.grantId)).toEqual(archive);
+      expect(reloaded.getGrant(legacy.grantId)?.archiveAgentId).toBeUndefined();
+    } finally { db.close(); }
+  });
 
   describe("createGrant", () => {
     it("creates a grant with default values", async () => {

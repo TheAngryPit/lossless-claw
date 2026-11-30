@@ -682,10 +682,7 @@ export function createLcmExpandQueryTool(input: {
 
       const agentScoped = input.deps.config.conversationScopePolicy?.mode === "agent";
       const callerSessionKey =
-        (agentScoped ? input.sessionKey : typeof input.requesterSessionKey === "string"
-          ? input.requesterSessionKey
-          : input.sessionId
-        )?.trim() ?? "";
+        (agentScoped ? input.sessionKey : input.requesterSessionKey ?? input.sessionId)?.trim() ?? "";
       const requestId = resolveExpansionRequestId(callerSessionKey);
       const recursionCheck = evaluateExpansionRecursionGuard({
         sessionKey: callerSessionKey,
@@ -815,9 +812,8 @@ export function createLcmExpandQueryTool(input: {
           });
         }
 
-        const requesterAgentId = resolveSessionAgentId(agentScoped ? callerSessionKey : undefined) ?? input.deps.normalizeAgentId(
-          input.deps.parseAgentSessionKey(callerSessionKey)?.agentId,
-        );
+        const requesterAgentId = (agentScoped ? resolveSessionAgentId(callerSessionKey) : undefined)
+          ?? input.deps.normalizeAgentId(input.deps.parseAgentSessionKey(callerSessionKey)?.agentId);
         const childExpansionDepth = resolveNextExpansionDepth(callerSessionKey);
 
         if (!conversationScope.allConversations) {

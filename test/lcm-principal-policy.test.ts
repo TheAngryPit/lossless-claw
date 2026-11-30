@@ -334,6 +334,8 @@ describe("principal-scoped recall with real SQLite stores", () => {
       expect(JSON.stringify(result)).toContain("sum_otheragent");
       const direct = await describeItem().execute("direct", { id: "sum_otheragent", allConversations: true });
       expect(JSON.stringify(direct)).toContain("policyfact otheragent");
+      const strictAdapter = await grep().execute("placeholder", { pattern: "policyfact", allConversations: true, archiveAgentId: null });
+      expect(JSON.stringify(strictAdapter)).toContain("sum_otheragent");
     }
   });
 
