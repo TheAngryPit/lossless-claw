@@ -103,7 +103,7 @@ For agent ownership across channels, groups, and sessions, set:
 {
   "conversationScopePolicy": {
     "mode": "agent",
-    "archiveAccess": [{ "readerAgentId": "k", "archiveAgentId": "eva" }]
+    "archiveAccess": [{ "readerAgentId": "assistant", "archiveAgentId": "historian" }]
   }
 }
 ```
@@ -118,9 +118,9 @@ For agent ownership across channels, groups, and sessions, set:
 - `unrestrictedAgents` exceptions are only for principal mode; agent mode
   rejects a nonempty exemption list. `archiveAccess` is optional, directed, and
   empty by default. It grants no access unless explicitly selected.
-- To select a named archive, pass `archiveAgentId: "eva"` to `lcm_grep`,
+- To select a named archive, pass `archiveAgentId: "historian"` to `lcm_grep`,
   `lcm_describe`, or `lcm_expand_query`. Only inactive conversations marked as
-  deliberate Hermes archives are eligible, never Eva's live conversations or
+  deliberate Hermes archives are eligible, never the owner's live conversations or
   ordinary archived sessions. A supplied `conversationId` narrows this set.
   Archives without summaries can be searched as messages with `lcm_grep`.
 - A delegated child is limited to the intersection of its grant and agent

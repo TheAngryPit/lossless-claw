@@ -31,7 +31,7 @@ function usage(): string {
     "",
     "Examples:",
     "  lossless-claw-migrate-sessions --source-format hermes --file /path/to/state.db --hermes-session-id <source-id> --db /path/to/lcm.db --session-id <destination-id> --session-key agent:main:imported --json",
-    "  lossless-claw-migrate-sessions --source-format hermes --file /path/to/state.db --hermes-session-id <source-id> --db /path/to/lcm.db --session-id <destination-id> --hermes-archive-agent eva --json",
+    "  lossless-claw-migrate-sessions --source-format hermes --file /path/to/state.db --hermes-session-id <source-id> --db /path/to/lcm.db --session-id <destination-id> --hermes-archive-agent historian --json",
     "  # Review the dry-run, then repeat with --apply to write changes.",
   ].join("\n");
 }

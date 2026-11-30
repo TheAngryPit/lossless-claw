@@ -660,7 +660,6 @@
           },
           "archiveAccess": {
             "type": "array",
-            "default": [],
             "items": {
               "type": "object",
               "additionalProperties": false,

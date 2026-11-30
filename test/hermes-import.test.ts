@@ -93,12 +93,12 @@ describe("Hermes selected-session import", () => {
 
   it("creates a detached owned archive and safely replays appended source rows", async () => {
     const f = fixture(); f.db.close();
-    const options = { ...f.options, sessionKey: undefined, hermesArchiveAgent: "eva", apply: true };
+    const options = { ...f.options, sessionKey: undefined, hermesArchiveAgent: "historian", apply: true };
     expect(await runSessionMigration(options)).toMatchObject({ errorFiles: 0, importedMessages: 1 });
     const binding = query(f.dbPath, "SELECT conversation_id, session_id, session_key, active, archive_cause, archived_at FROM conversations")[0]!;
     expect(binding).toMatchObject({ session_id: "target", active: 0, archive_cause: HERMES_ARCHIVE_CAUSE, archived_at: expect.any(String) });
-    expect(binding.session_key).toMatch(/^agent:eva:hermes-archive:[0-9a-f]{64}$/);
-    expect(resolveSessionAgentId(String(binding.session_key))).toBe("eva");
+    expect(binding.session_key).toMatch(/^agent:historian:hermes-archive:[0-9a-f]{64}$/);
+    expect(resolveSessionAgentId(String(binding.session_key))).toBe("historian");
     const db = new DatabaseSync(f.dbPath, { readOnly: true });
     try {
       expect(await new ConversationStore(db).getConversationForSession({ sessionId: "target", sessionKey: String(binding.session_key) }))
@@ -117,13 +117,13 @@ describe("Hermes selected-session import", () => {
 
   it("does not rebind an archive under another owner or into a continuing session", async () => {
     const f = fixture(); f.db.close();
-    const options = { ...f.options, sessionKey: undefined, hermesArchiveAgent: "eva", apply: true };
+    const options = { ...f.options, sessionKey: undefined, hermesArchiveAgent: "historian", apply: true };
     expect(await runSessionMigration(options)).toMatchObject({ errorFiles: 0 });
-    for (const conflicting of [{ ...options, hermesArchiveAgent: "alma" }, { ...f.options, apply: true }]) {
+    for (const conflicting of [{ ...options, hermesArchiveAgent: "another-agent" }, { ...f.options, apply: true }]) {
       expect(await runSessionMigration(conflicting)).toMatchObject({ files: [{ status: "error", reason: "hermes-archive-binding-conflict" }] });
     }
     expect(query(f.dbPath, "SELECT session_key, active FROM conversations")).toEqual([
-      { session_key: expect.stringMatching(/^agent:eva:/), active: 0 },
+      { session_key: expect.stringMatching(/^agent:historian:/), active: 0 },
     ]);
     expect(query(f.dbPath, "SELECT count(*) AS n FROM messages")).toEqual([{ n: 1 }]);
   });
@@ -131,15 +131,15 @@ describe("Hermes selected-session import", () => {
   it("does not convert an existing continuing destination into a shared archive", async () => {
     const f = fixture(); f.db.close();
     expect(await runSessionMigration({ ...f.options, apply: true })).toMatchObject({ errorFiles: 0 });
-    expect(await runSessionMigration({ ...f.options, apply: true, sessionKey: undefined, hermesArchiveAgent: "eva" }))
+    expect(await runSessionMigration({ ...f.options, apply: true, sessionKey: undefined, hermesArchiveAgent: "historian" }))
       .toMatchObject({ files: [{ status: "error", reason: "hermes-archive-binding-conflict" }] });
     expect(query(f.dbPath, "SELECT active, archive_cause FROM conversations")).toEqual([{ active: 1, archive_cause: null }]);
   });
 
   it.each([
     { sessionKey: "bare-key" }, { sessionKey: "agent:main:hermes-archive:spoof" },
-    { sessionKey: undefined, hermesArchiveAgent: "Eva" }, { hermesArchiveAgent: "eva" },
-    { sourceFormat: "codex" as const, hermesSessionId: undefined, hermesArchiveAgent: "eva" },
+    { sessionKey: undefined, hermesArchiveAgent: "Historian" }, { hermesArchiveAgent: "historian" },
+    { sourceFormat: "codex" as const, hermesSessionId: undefined, hermesArchiveAgent: "historian" },
   ])("rejects unsafe archive bindings before touching the destination: %j", async (invalid) => {
     const f = fixture(); f.db.close();
     await expect(runSessionMigration({ ...f.options, ...invalid, apply: true })).rejects.toThrow(/agent-owned|hermes-archive-agent/);
@@ -299,7 +299,7 @@ describe("Hermes selected-session import", () => {
   it("rejects conflicting bindings and native messages in the destination", async () => {
     const f = fixture(); f.db.close();
     await runSessionMigration({ ...f.options, apply: true });
-    expect((await runSessionMigration({ ...f.options, sessionKey: "different", apply: true })).files[0].reason).toBe("destination-binding-mismatch");
+    expect((await runSessionMigration({ ...f.options, sessionKey: "agent:main:different", apply: true })).files[0].reason).toBe("destination-binding-mismatch");
     const db = createLcmDatabaseConnection(f.dbPath);
     await new ConversationStore(db).createMessage({ conversationId: 1, seq: 2, role: "user", content: "live turn", tokenCount: 2 });
     closeLcmConnection(db);

@@ -81,10 +81,10 @@ uses the current session family; `allConversations: true` searches the caller's
 conversations, never every agent's. Unknown owners and invalid host keys fail closed.
 
 `archiveAccess` defaults to `[]`. With `mode: "agent"`, a directed pair such as
-`{ "readerAgentId": "k", "archiveAgentId": "eva" }` lets K explicitly pass
-`archiveAgentId: "eva"` to grep, describe, or expand_query. That selects only
-inactive conversations marked as Hermes imports. It does not expose live or
-normally archived Eva sessions, and does not change K's ordinary recall scope.
+`{ "readerAgentId": "assistant", "archiveAgentId": "historian" }` lets the assistant pass
+`archiveAgentId: "historian"` to grep, describe, or expand_query. That selects only
+inactive conversations marked as Hermes imports. It does not expose the historian's live or normally archived sessions, and does not
+change the reader's ordinary recall scope.
 Delegated reads must still fit the original grant and agent policy. See
 [Agent-scoped recall](../../../docs/configuration.md#agent-scoped-recall-and-named-import-archives).
 
