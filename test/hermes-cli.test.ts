@@ -56,7 +56,7 @@ it("dry-runs, imports all 260 records, safely replays and rejects changed histor
 
 it("imports into an explicit detached archive with the actual CLI", () => {
   const target = join(root, "archive.db");
-  const input = args.map((arg) => arg === dbPath ? target : arg === "--session-key" ? "--hermes-archive-agent" : arg === "agent:main:hermes" ? "eva" : arg);
+  const input = args.map((arg) => arg === dbPath ? target : arg === "--session-key" ? "--hermes-archive-agent" : arg === "agent:main:hermes" ? "historian" : arg);
   const dryRun = run([], input);
   expect(dryRun.status).toBe(0);
   expect(existsSync(target)).toBe(false);
@@ -65,7 +65,7 @@ it("imports into an explicit detached archive with the actual CLI", () => {
   const db = new DatabaseSync(target, { readOnly: true });
   try {
     expect(db.prepare("SELECT session_key, active, archive_cause FROM conversations").get()).toMatchObject({
-      session_key: expect.stringMatching(/^agent:eva:hermes-archive:/), active: 0, archive_cause: "hermes-import",
+      session_key: expect.stringMatching(/^agent:historian:hermes-archive:/), active: 0, archive_cause: "hermes-import",
     });
   } finally { db.close(); }
 });

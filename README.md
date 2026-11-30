@@ -168,8 +168,8 @@ Use a quiescent database or a consistent SQLite backup including committed WAL
 data; copying only the main file of an active WAL database can omit history.
 
 For a detached, agent-owned archive, replace `--session-key` with
-`--hermes-archive-agent eva`. Use a fresh destination `--session-id`, not a live
-OpenClaw session ID. The importer assigns a stable key in Eva's agent namespace
+`--hermes-archive-agent historian`. Use a fresh destination `--session-id`, not a live
+OpenClaw session ID. The importer assigns a stable key in the specified agent's agent namespace
 and records the conversation as an inactive, deliberate Hermes archive in the
 same transaction as the import. Repeat the same options for verified append-only
 replay. Existing native sessions and archives belonging to another agent are not
